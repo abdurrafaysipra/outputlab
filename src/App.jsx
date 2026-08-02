@@ -11,7 +11,7 @@ import {
   Activity, Bed, Heart, Bell, BellRing, Sparkles, Target, Zap, Play, Pause, RotateCcw,
   History, LayoutDashboard, ListChecks, Palette, ShieldCheck, AlertTriangle, ArrowLeft, Trophy,
   Coffee, Brain, Leaf, Waves, Mountain, Info, Image as ImageIcon, MapPin, Droplet,
-  Dumbbell, Music, PenLine, Hourglass, LayoutGrid, Search,
+  Dumbbell, Music, PenLine, Hourglass, LayoutGrid, Search, Cloud,
   Bold, Italic, Underline, Strikethrough, Highlighter, List, ListOrdered, Quote,
   AlignLeft, Eraser, Camera, Maximize2, Minimize2, Tag, Undo2
 } from "lucide-react";
@@ -208,14 +208,133 @@ const sleepMins = (sleep, d) => sleepList(sleep, d).reduce((a, b) => a + (b.minu
 // deliberately lightweight — obfuscation for a personal offline app, not real crypto
 const makeCode = () => Array.from({ length: 3 }, () => Math.random().toString(36).slice(2, 6).toUpperCase()).join("-");
 
+function downloadBackup(state) {
+  const safe = { ...state, session: false };
+  const blob = new Blob([JSON.stringify(safe, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `outputlab-backup-${today()}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 const scramble = (s) => { try { return btoa(unescape(encodeURIComponent("ar$" + s))); } catch { return "ar$" + s; } };
 
 /* ============================ STORAGE ============================= */
 
+/* ======================= CLOUD ACCOUNTS (Supabase) =====================
+ * Plain HTTP only — no SDK, no native plugin, nothing that can crash the
+ * app. If the two constants below are left blank the app runs exactly as
+ * before, storing everything on the device.
+ *
+ * Fill these in from your Supabase project: Settings -> API
+ * -------------------------------------------------------------------- */
+
+const SUPABASE_URL = "https://ztbsavzpkdelaxjfehxe.supabase.co";      // e.g. https://abcdefgh.supabase.co
+const SUPABASE_ANON_KEY = "sb_publishable_GnbkZFDnRN1W3MkA2DYnlQ_9w5_dRJ1"; // the long "anon public" key — safe to ship
+
+const cloudOn = () => !!(SUPABASE_URL && SUPABASE_ANON_KEY);
+
+const SESSION_KEY = "ar_companion_session";
+
+const authHeaders = (token) => ({
+  "Content-Type": "application/json",
+  apikey: SUPABASE_ANON_KEY,
+  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+});
+
+async function cloudCall(path, opts = {}, token) {
+  const res = await fetch(`${SUPABASE_URL}${path}`, {
+    ...opts,
+    headers: { ...authHeaders(token), ...(opts.headers || {}) },
+  });
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
+  if (!res.ok) {
+    const msg = body?.msg || body?.message || body?.error_description || body?.error || `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return body;
+}
+
+/* ---- auth ---- */
+
+async function cloudSignUp(email, password, name) {
+  const body = await cloudCall("/auth/v1/signup", {
+    method: "POST",
+    body: JSON.stringify({ email, password, data: { name } }),
+  });
+  // With email confirmation switched on, Supabase returns a user but no session.
+  if (!body?.access_token) return { needsConfirm: true, user: body?.user || body };
+  return { session: body };
+}
+
+async function cloudSignIn(email, password) {
+  return cloudCall("/auth/v1/token?grant_type=password", {
+    method: "POST",
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+async function cloudRefresh(refresh_token) {
+  return cloudCall("/auth/v1/token?grant_type=refresh_token", {
+    method: "POST",
+    body: JSON.stringify({ refresh_token }),
+  });
+}
+
+async function cloudResetEmail(email) {
+  return cloudCall("/auth/v1/recover", {
+    method: "POST",
+    body: JSON.stringify({ email }),
+  });
+}
+
+async function cloudUpdatePassword(token, password) {
+  return cloudCall("/auth/v1/user", {
+    method: "PUT",
+    body: JSON.stringify({ password }),
+  }, token);
+}
+
+/* ---- the user's row ---- */
+
+async function cloudPull(token, userId) {
+  const rows = await cloudCall(
+    `/rest/v1/app_state?user_id=eq.${userId}&select=data,updated_at`, {}, token);
+  return rows?.[0] || null;
+}
+
+async function cloudPush(token, userId, state) {
+  // photos stay on the device — base64 images would bloat every sync
+  const payload = { ...state, session: false, drive: undefined,
+    diary: (state.diary || []).map((e) => ({ ...e, images: [] })) };
+  await cloudCall("/rest/v1/app_state", {
+    method: "POST",
+    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({ user_id: userId, data: payload, updated_at: new Date().toISOString() }),
+  }, token);
+}
+
+/* ---- session kept on the device so the app opens signed in ---- */
+
+async function saveSession(sess) {
+  try { await rawSet(SESSION_KEY, JSON.stringify(sess)); } catch { /* memory only */ }
+}
+async function loadSession() {
+  const v = await rawGet(SESSION_KEY);
+  try { return v ? JSON.parse(v) : null; } catch { return null; }
+}
+async function clearSession() { await rawDel(SESSION_KEY); }
+
 const APP_NAME = "OutputLab";
 const KEY = "ar_companion_v1";
 
-const DEFAULT_STATE = {
+const BLANK_STATE = {
   account: null,
   session: false,
   theme: DEFAULT_THEME_ID,
@@ -234,29 +353,248 @@ const DEFAULT_STATE = {
   studyGoal: 120,
   timerLength: 25,
   events: [],
+  drive: { email: "", lastBackup: 0, auto: true },
 };
 
-const memFallback = { v: null };
+// a shallow spread would hand out the *same* nested objects every time,
+// so one account's data could bleed into the next. Always deep-copy.
+const freshState = () => JSON.parse(JSON.stringify(BLANK_STATE));
+
+const TRASH_KEY = "ar_companion_trash";     // soft-deleted account, kept for a grace period
+const SNAP_PREFIX = "ar_companion_snap_";   // automatic daily restore points
+const TRASH_DAYS = 30;
+const SNAP_KEEP = 10;
+
+const memFallback = {};
+
+async function rawGet(k) {
+  try {
+    if (typeof window !== "undefined" && window.storage) {
+      const r = await window.storage.get(k, false);
+      if (r && r.value) return r.value;
+    }
+  } catch { /* key has never been written */ }
+  return memFallback[k] || null;
+}
+async function rawSet(k, v) {
+  memFallback[k] = v;
+  try { if (typeof window !== "undefined" && window.storage) await window.storage.set(k, v, false); } catch { /* memory only */ }
+}
+async function rawDel(k) {
+  delete memFallback[k];
+  try { if (typeof window !== "undefined" && window.storage) await window.storage.delete(k, false); } catch { /* nothing there */ }
+}
+async function rawList(prefix) {
+  try {
+    if (typeof window !== "undefined" && window.storage) {
+      const r = await window.storage.list(prefix, false);
+      if (r && r.keys) return r.keys;
+    }
+  } catch { /* listing unsupported */ }
+  return Object.keys(memFallback).filter((k) => k.startsWith(prefix));
+}
+
+// Photos are by far the largest thing stored. A restore point without them
+// still brings back every prayer, habit, reflection and session, and it keeps
+// snapshots small enough that they always write.
+function lighten(state) {
+  return { ...state, diary: (state.diary || []).map((e) => ({ ...e, images: [] })) };
+}
+
 const store = {
   async get() {
+    const v = await rawGet(KEY);
+    try { return v ? JSON.parse(v) : null; } catch { return null; }
+  },
+  async set(obj) { await rawSet(KEY, JSON.stringify(obj)); },
+  async wipe() { await rawDel(KEY); },
+
+  /* ---- soft delete: nothing is really gone until the grace period ends ---- */
+  async trash(state) {
+    await rawSet(TRASH_KEY, JSON.stringify({ deletedAt: Date.now(), state }));
+  },
+  async peekTrash() {
+    const v = await rawGet(TRASH_KEY);
+    if (!v) return null;
     try {
-      if (typeof window !== "undefined" && window.storage) {
-        const r = await window.storage.get(KEY, false);
-        if (r && r.value) return JSON.parse(r.value);
-      }
-    } catch { /* first run, or storage unavailable */ }
-    return memFallback.v ? JSON.parse(memFallback.v) : null;
+      const t = JSON.parse(v);
+      const age = (Date.now() - t.deletedAt) / 86400000;
+      if (age > TRASH_DAYS) { await rawDel(TRASH_KEY); return null; }
+      return { ...t, daysLeft: Math.max(0, Math.ceil(TRASH_DAYS - age)) };
+    } catch { return null; }
   },
-  async set(obj) {
-    const s = JSON.stringify(obj);
-    memFallback.v = s;
-    try { if (typeof window !== "undefined" && window.storage) await window.storage.set(KEY, s, false); } catch { /* keep in memory */ }
+  async emptyTrash() { await rawDel(TRASH_KEY); },
+
+  /* ---- automatic restore points, one per day ---- */
+  async snapshot(state) {
+    if (!state?.account) return;
+    const key = SNAP_PREFIX + today();
+    try {
+      await rawSet(key, JSON.stringify({ at: Date.now(), state: lighten(state) }));
+    } catch { return; }               // over quota: skip rather than break saving
+    const keys = (await rawList(SNAP_PREFIX)).sort();
+    for (const old of keys.slice(0, Math.max(0, keys.length - SNAP_KEEP))) await rawDel(old);
   },
-  async wipe() {
-    memFallback.v = null;
-    try { if (typeof window !== "undefined" && window.storage) await window.storage.delete(KEY, false); } catch { /* nothing to remove */ }
+  async listSnapshots() {
+    const keys = (await rawList(SNAP_PREFIX)).sort().reverse();
+    const out = [];
+    for (const k of keys) {
+      const v = await rawGet(k);
+      if (!v) continue;
+      try {
+        const snap = JSON.parse(v);
+        const st = snap.state || {};
+        out.push({
+          key: k,
+          date: k.slice(SNAP_PREFIX.length),
+          at: snap.at,
+          counts: {
+            prayers: Object.keys(st.prayers || {}).length,
+            diary: (st.diary || []).length,
+            habits: (st.habits || []).length,
+            focus: (st.study || []).length,
+            events: (st.events || []).length,
+          },
+        });
+      } catch { /* skip an unreadable snapshot */ }
+    }
+    return out;
+  },
+  async readSnapshot(k) {
+    const v = await rawGet(k);
+    if (!v) return null;
+    try { return JSON.parse(v).state; } catch { return null; }
   },
 };
+
+/* ==================== GOOGLE DRIVE BACKUP (optional) ====================
+ * The backup lands in the user's OWN Drive, in the hidden appDataFolder that
+ * only this app can see. We never hold a copy, and no server is involved.
+ * Everything here degrades quietly: if the plugin isn't installed, or the user
+ * never signs in, the rest of the app carries on exactly as before.
+ * ---------------------------------------------------------------------- */
+
+const DRIVE_FILE = "outputlab-backup.json";
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3";
+
+// main.jsx imports the plugin and parks it here. The plugin only registers
+// itself with Capacitor when its JS module is imported — registering it in
+// MainActivity.java alone is not enough, which is easy to miss.
+const googleAuth = () => {
+  if (typeof window === "undefined") return null;
+  return window.__googleAuth || window.Capacitor?.Plugins?.GoogleAuth || null;
+};
+
+const isNative = () =>
+  typeof window !== "undefined" && window.Capacitor?.isNativePlatform?.() === true;
+
+const driveAvailable = () => !!googleAuth();
+
+// A short, specific reason the button can't work — better than a dead button
+function driveBlockedReason() {
+  if (typeof window === "undefined") return "Not available here.";
+  if (!window.Capacitor) return "Drive backup works in the installed Android app, not in a browser.";
+  if (!isNative()) return "Drive backup works in the installed Android app, not in a browser.";
+  if (!googleAuth()) return "The Google sign-in plugin didn't load. Rebuild the app and try again.";
+  return "";
+}
+
+let driveToken = null;
+
+async function driveSignIn() {
+  const g = googleAuth();
+  if (!g) throw new Error(driveBlockedReason() || "Google sign-in isn't available.");
+  let user;
+  try {
+    user = await g.signIn();
+  } catch (e) {
+    const code = e?.code ?? e?.message ?? "";
+    if (String(code).includes("10") || /DEVELOPER_ERROR/i.test(String(code)))
+      throw new Error("Google rejected the app's signature. Make sure you installed the signed release build.");
+    if (/12501|cancel/i.test(String(code))) throw new Error("Sign-in cancelled.");
+    throw new Error(`Google sign-in failed: ${code || "unknown error"}`);
+  }
+  driveToken = user?.authentication?.accessToken || null;
+  if (!driveToken) throw new Error("Google didn't return an access token.");
+  return user?.email || "your Google account";
+}
+
+async function driveRefresh() {
+  const g = googleAuth();
+  if (!g) return null;
+  try {
+    const r = await g.refresh();
+    driveToken = r?.accessToken || driveToken;
+  } catch { /* the existing token may still be valid */ }
+  return driveToken;
+}
+
+async function driveSignOut() {
+  driveToken = null;
+  try { await googleAuth()?.signOut(); } catch { /* already signed out */ }
+}
+
+async function driveFetch(url, opts = {}) {
+  if (!driveToken) await driveRefresh();
+  if (!driveToken) throw new Error("Sign in to Google Drive first.");
+  const res = await fetch(url, {
+    ...opts,
+    headers: { Authorization: `Bearer ${driveToken}`, ...(opts.headers || {}) },
+  });
+  if (res.status === 401) {
+    await driveRefresh();
+    return fetch(url, {
+      ...opts,
+      headers: { Authorization: `Bearer ${driveToken}`, ...(opts.headers || {}) },
+    });
+  }
+  return res;
+}
+
+async function driveFindFile() {
+  const q = encodeURIComponent(`name='${DRIVE_FILE}'`);
+  const res = await driveFetch(
+    `${DRIVE_API}/files?spaces=appDataFolder&q=${q}&fields=files(id,modifiedTime,size)`);
+  if (!res.ok) throw new Error(`Drive returned ${res.status}`);
+  const data = await res.json();
+  return data.files?.[0] || null;
+}
+
+async function driveUpload(state) {
+  const body = JSON.stringify({ ...state, session: false }, null, 2);
+  const existing = await driveFindFile();
+  const meta = existing
+    ? { name: DRIVE_FILE }
+    : { name: DRIVE_FILE, parents: ["appDataFolder"] };
+
+  const boundary = "outputlab" + Date.now();
+  const payload =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(meta)}\r\n` +
+    `--${boundary}\r\nContent-Type: application/json\r\n\r\n` +
+    `${body}\r\n--${boundary}--`;
+
+  const url = existing
+    ? `${DRIVE_UPLOAD}/files/${existing.id}?uploadType=multipart`
+    : `${DRIVE_UPLOAD}/files?uploadType=multipart`;
+
+  const res = await driveFetch(url, {
+    method: existing ? "PATCH" : "POST",
+    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+    body: payload,
+  });
+  if (!res.ok) throw new Error(`Upload failed (${res.status})`);
+  return true;
+}
+
+async function driveDownload() {
+  const f = await driveFindFile();
+  if (!f) return null;
+  const res = await driveFetch(`${DRIVE_API}/files/${f.id}?alt=media`);
+  if (!res.ok) throw new Error(`Download failed (${res.status})`);
+  return { data: await res.json(), modifiedTime: f.modifiedTime };
+}
 
 /* ============================ CONTEXT ============================= */
 
@@ -457,36 +795,83 @@ function ChartFrame({ height = 210, children }) {
 
 /* ============================== AUTH ============================== */
 
-function AuthScreen({ account, onSignup, onLogin }) {
+function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash, onUndelete, onCloudAuth }) {
   const { update, toast } = useApp();
-  const [mode, setMode] = useState(account ? "login" : "signup");
+  const [mode, setMode] = useState(account || cloudOn() ? "login" : "signup");
   const [f, setF] = useState({ name: "", email: account?.email || "", password: "", confirm: "" });
   const [show, setShow] = useState(false);
   const [err, setErr] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(null);
   const [resetOpen, setResetOpen] = useState(false);
   const [rf, setRf] = useState({ email: "", code: "", next: "", confirm: "" });
   const [rErr, setRErr] = useState("");
-  const set = (k) => (e) => { setF((p) => ({ ...p, [k]: e.target.value })); setErr(""); };
+  const fileRef = useRef(null);
+  const set = (k) => (e) => { setF((p) => ({ ...p, [k]: e.target.value })); setErr(""); setNote(""); };
   const setR = (k) => (e) => { setRf((p) => ({ ...p, [k]: e.target.value })); setRErr(""); };
 
-  const submit = () => {
+  const submit = async () => {
     const email = f.email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setErr("That email address isn't valid.");
+    if (f.password.length < 6) return setErr("Passwords need at least 6 characters.");
+
+    /* ---------- cloud accounts ---------- */
+    if (cloudOn()) {
+      setBusy(true); setErr(""); setNote("");
+      try {
+        if (mode === "signup") {
+          if (f.name.trim().length < 2) throw new Error("Enter a name with at least 2 characters.");
+          if (f.password !== f.confirm) throw new Error("The two passwords don't match.");
+          const r = await cloudSignUp(email, f.password, f.name.trim());
+          if (r.needsConfirm) {
+            setNote(`Almost there — check ${email} for a confirmation link, then sign in.`);
+            setMode("login");
+            return;
+          }
+          await onCloudAuth(r.session, f.name.trim());
+        } else {
+          const sess = await cloudSignIn(email, f.password);
+          await onCloudAuth(sess, null);
+        }
+      } catch (e) {
+        const m = String(e?.message || e);
+        setErr(/invalid login/i.test(m) ? "That email and password don't match an account."
+          : /already registered|already been registered/i.test(m) ? "There's already an account with that email — sign in instead."
+          : /Failed to fetch|NetworkError|network/i.test(m) ? "No connection. Check your internet and try again."
+          : m);
+      } finally { setBusy(false); }
+      return;
+    }
+
+    /* ---------- device-only fallback ---------- */
     if (mode === "signup") {
       if (f.name.trim().length < 2) return setErr("Enter a name with at least 2 characters.");
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setErr("That email address isn't valid.");
-      if (f.password.length < 6) return setErr("Passwords need at least 6 characters.");
       if (f.password !== f.confirm) return setErr("The two passwords don't match.");
       setPending({ name: f.name.trim(), email, pass: scramble(f.password), created: today(), recovery: makeCode() });
     } else {
-      if (!account) return setErr("There's no account on this device yet — create one first.");
+      if (!account) return setErr(trash
+        ? "That account was deleted — use \u201cBring it all back\u201d above to recover it."
+        : "There's no account on this device yet — create one first.");
       if (email !== account.email) return setErr("No account found for that email.");
       if (scramble(f.password) !== account.pass) return setErr("That password is incorrect.");
       onLogin();
     }
   };
 
-  const doReset = () => {
+  const sendReset = async () => {
+    const email = f.email.trim().toLowerCase();
+    if (!email) return setErr("Enter your email above first, then tap this again.");
+    setBusy(true);
+    try {
+      await cloudResetEmail(email);
+      setNote(`If an account exists for ${email}, a reset link is on its way.`);
+      setErr("");
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+
+  const doLocalReset = () => {
     if (!account) return setRErr("There's no account on this device to reset.");
     if (rf.email.trim().toLowerCase() !== account.email) return setRErr("No account found for that email.");
     if (rf.code.trim().toUpperCase() !== (account.recovery || "")) return setRErr("That recovery code doesn't match.");
@@ -519,8 +904,8 @@ function AuthScreen({ account, onSignup, onLogin }) {
       <div className="auth-form-wrap">
         <div className="auth-form">
           <div className="auth-tabs">
-            <button className={mode === "login" ? "on" : ""} onClick={() => { setMode("login"); setErr(""); }}>Sign in</button>
-            <button className={mode === "signup" ? "on" : ""} onClick={() => { setMode("signup"); setErr(""); }}>Create account</button>
+            <button className={mode === "login" ? "on" : ""} onClick={() => { setMode("login"); setErr(""); setNote(""); }}>Sign in</button>
+            <button className={mode === "signup" ? "on" : ""} onClick={() => { setMode("signup"); setErr(""); setNote(""); }}>Create account</button>
           </div>
 
           {mode === "signup" && (
@@ -531,7 +916,8 @@ function AuthScreen({ account, onSignup, onLogin }) {
           )}
           <Field label="Email">
             <div className="input-wrap"><Mail size={15} className="input-ico" />
-              <input className="input" type="email" value={f.email} onChange={set("email")} placeholder="you@example.com" /></div>
+              <input className="input" type="email" autoCapitalize="none" autoCorrect="off"
+                value={f.email} onChange={set("email")} placeholder="you@example.com" /></div>
           </Field>
           <Field label="Password">
             <div className="input-wrap"><KeyRound size={15} className="input-ico" />
@@ -551,32 +937,62 @@ function AuthScreen({ account, onSignup, onLogin }) {
           )}
 
           {err && <div className="alert"><AlertTriangle size={14} />{err}</div>}
+          {note && <div className="notice notice-save"><ShieldCheck size={15} /><div><p style={{ margin: 0 }}>{note}</p></div></div>}
 
-          <Btn variant="primary" size="lg" onClick={submit}>
-            {mode === "signup" ? "Create account" : "Sign in"}
+          {trash && !account && (
+            <div className="notice notice-save">
+              <ShieldCheck size={15} />
+              <div>
+                <b>Your deleted account is still recoverable.</b>
+                <p>Kept on this phone for <b>{trash.daysLeft} more day{trash.daysLeft === 1 ? "" : "s"}</b>, then erased for good.</p>
+                <div className="row-gap">
+                  <Btn variant="primary" size="sm" icon={Undo2} onClick={onUndelete}>Bring it all back</Btn>
+                  <button className="link" onClick={() => fileRef.current?.click()}>Or load a backup file</button>
+                </div>
+              </div>
+            </div>
+          )}
+          <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={async (ev) => {
+            const file = ev.target.files?.[0];
+            ev.target.value = "";
+            if (!file) return;
+            try {
+              const parsed = JSON.parse(await file.text());
+              if (!parsed || typeof parsed !== "object" || !parsed.account)
+                return setErr("That file doesn't look like an OutputLab backup.");
+              onRestore?.(parsed);
+            } catch { setErr("That file couldn't be read."); }
+          }} />
+
+          <Btn variant="primary" size="lg" onClick={submit} disabled={busy}>
+            {busy ? "Just a moment…" : mode === "signup" ? "Create account" : "Sign in"}
           </Btn>
 
           {mode === "login" && (
             <p className="auth-fine">
-              <button className="link" onClick={() => { setRf({ email: account?.email || "", code: "", next: "", confirm: "" }); setRErr(""); setResetOpen(true); }}>Forgot your password?</button>
+              <button className="link" onClick={() => {
+                if (cloudOn()) return sendReset();
+                setRf({ email: account?.email || "", code: "", next: "", confirm: "" });
+                setRErr(""); setResetOpen(true);
+              }}>Forgot your password?</button>
               {" · "}
               No account yet? <button className="link" onClick={() => { setMode("signup"); setErr(""); }}>Create one</button>.
             </p>
           )}
 
           <p className="auth-fine">
-            {APP_NAME} keeps everything in this app's storage on your device. Nothing is uploaded, so your
-            recovery code is the only way back into a forgotten account.
+            {cloudOn()
+              ? `${APP_NAME} keeps your records with your account, so they're waiting for you on any phone you sign in on.`
+              : `${APP_NAME} keeps everything in this app's storage on your device. Nothing is uploaded, so your recovery code is the only way back into a forgotten account.`}
           </p>
         </div>
       </div>
 
-      {/* recovery code, shown once on sign-up */}
+      {/* recovery code, device-only mode */}
       <Modal open={!!pending} onClose={() => pending && onSignup(pending)} title="Save your recovery code" width={460}>
         <p className="modal-note">
-          There's no server behind {APP_NAME}, so no reset email can be sent. This code is what proves the
-          account is yours if you forget the password. Write it down somewhere safe — it's shown once here,
-          and afterwards only in Settings.
+          There's no server behind {APP_NAME} in this mode, so no reset email can be sent. This code proves the
+          account is yours if you forget the password. Write it down — it's shown once here.
         </p>
         <div className="code-box mono">{pending?.recovery}</div>
         <div className="modal-actions">
@@ -585,13 +1001,10 @@ function AuthScreen({ account, onSignup, onLogin }) {
         </div>
       </Modal>
 
-      {/* password reset */}
+      {/* device-only password reset */}
       <Modal open={resetOpen} onClose={() => setResetOpen(false)} title="Reset your password" width={480}>
-        <p className="modal-note">
-          Enter the email on the account and the recovery code you were given when you signed up. If you never
-          saved it, you can still read it in Settings from a signed-in session.
-        </p>
-        <Field label="Email"><input className="input" value={rf.email} onChange={setR("email")} placeholder="you@example.com" /></Field>
+        <p className="modal-note">Enter the email on the account and the recovery code you saved when you signed up.</p>
+        <Field label="Email"><input className="input" value={rf.email} onChange={setR("email")} /></Field>
         <Field label="Recovery code"><input className="input mono" value={rf.code} onChange={setR("code")} placeholder="XXXX-XXXX-XXXX" /></Field>
         <div className="two-col">
           <Field label="New password"><input className="input" type="password" value={rf.next} onChange={setR("next")} /></Field>
@@ -601,7 +1014,7 @@ function AuthScreen({ account, onSignup, onLogin }) {
         <div className="modal-actions">
           <span className="spacer" />
           <Btn variant="soft" onClick={() => setResetOpen(false)}>Cancel</Btn>
-          <Btn variant="primary" icon={KeyRound} onClick={doReset}>Reset password</Btn>
+          <Btn variant="primary" icon={KeyRound} onClick={doLocalReset}>Reset password</Btn>
         </div>
       </Modal>
     </div>
@@ -2818,16 +3231,33 @@ function ScheduleStats() {
 
 /* ========================== 6 · SETTINGS ========================== */
 
-function SettingsModule({ onSignOut, onDelete }) {
+function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syncing, onChangeCloudPassword,
+                         onDriveLink, onDriveUnlink, onDriveBackup, onDriveRestore,
+                         driveMsg, onClearDriveMsg }) {
   const { state, update, theme, toast } = useApp();
   const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
   const [pwErr, setPwErr] = useState("");
   const [delOpen, setDelOpen] = useState(false);
   const [showCode, setShowCode] = useState(false);
+  const restoreRef = useRef(null);
+  const [snaps, setSnaps] = useState(null);
+  const [confirmSnap, setConfirmSnap] = useState(null);
+  const loadSnaps = useCallback(() => { store.listSnapshots().then(setSnaps); }, []);
+  useEffect(() => { loadSnaps(); }, [loadSnaps]);
   const [del, setDel] = useState({ email: "", password: "" });
   const [delErr, setDelErr] = useState("");
 
-  const changePassword = () => {
+  const changePassword = async () => {
+    if (cloudOn()) {
+      if (pw.next.length < 6) return setPwErr("New passwords need at least 6 characters.");
+      if (pw.next !== pw.confirm) return setPwErr("The two new passwords don't match.");
+      try {
+        await onChangeCloudPassword(pw.next);
+        setPw({ current: "", next: "", confirm: "" });
+        setPwErr("");
+      } catch (e) { setPwErr(String(e?.message || e)); }
+      return;
+    }
     if (scramble(pw.current) !== state.account.pass) return setPwErr("Your current password is wrong.");
     if (pw.next.length < 6) return setPwErr("New passwords need at least 6 characters.");
     if (pw.next !== pw.confirm) return setPwErr("The two new passwords don't match.");
@@ -2873,7 +3303,7 @@ function SettingsModule({ onSignOut, onDelete }) {
 
         <Card>
           <SectionTitle icon={KeyRound} title="Change password" sub="You'll use the new one next time you sign in" />
-          <Field label="Current password"><input className="input" type="password" value={pw.current} onChange={(e) => { setPw({ ...pw, current: e.target.value }); setPwErr(""); }} /></Field>
+          {!cloudOn() && <Field label="Current password"><input className="input" type="password" value={pw.current} onChange={(e) => { setPw({ ...pw, current: e.target.value }); setPwErr(""); }} /></Field>}
           <div className="two-col">
             <Field label="New password"><input className="input" type="password" value={pw.next} onChange={(e) => { setPw({ ...pw, next: e.target.value }); setPwErr(""); }} /></Field>
             <Field label="Confirm new"><input className="input" type="password" value={pw.confirm} onChange={(e) => { setPw({ ...pw, confirm: e.target.value }); setPwErr(""); }} /></Field>
@@ -2893,15 +3323,84 @@ function SettingsModule({ onSignOut, onDelete }) {
             <p className="acct-n">{state.account.name}</p>
             <p className="acct-e mono">{state.account.email}</p>
             <p className="acct-s dim">Keeping records since {fmtShort(state.account.created)}</p>
-            <p className="acct-s dim">
+            {cloudOn() && (
+              <p className="acct-s dim" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Cloud size={12} />
+                {syncing ? "Syncing…" : "Saved to your account — sign in on any phone"}
+              </p>
+            )}
+            {!cloudOn() && <p className="acct-s dim">
               Recovery code:{" "}
               {showCode
                 ? <b className="mono">{state.account.recovery}</b>
                 : <button className="link" onClick={() => setShowCode(true)}>show</button>}
-            </p>
+            </p>}
           </div>
           <Btn variant="soft" icon={LogOut} onClick={onSignOut}>Sign out</Btn>
         </div>
+      </Card>
+
+      <Card>
+        <SectionTitle icon={ShieldCheck} title="Backup file" sub="A file you can keep, and load back in later"
+          right={
+            <div className="row-gap">
+              <Btn variant="soft" size="sm" icon={Check} onClick={() => { downloadBackup(state); toast("Backup saved to your downloads."); }}>Save a backup</Btn>
+              <Btn variant="soft" size="sm" icon={History} onClick={() => restoreRef.current?.click()}>Restore</Btn>
+            </div>
+          } />
+        <p className="modal-note" style={{ marginBottom: 0 }}>
+          Nothing is stored on a server, so this file is how you move your records to a new phone — and your
+          insurance if this one is lost. Save it to Google Drive or email it to yourself. Worth doing once a month.
+        </p>
+        <input ref={restoreRef} type="file" accept="application/json,.json" hidden onChange={async (ev) => {
+          const f = ev.target.files?.[0];
+          ev.target.value = "";
+          if (!f) return;
+          try {
+            const parsed = JSON.parse(await f.text());
+            if (!parsed || typeof parsed !== "object" || !parsed.account)
+              return toast("That file doesn't look like an OutputLab backup.");
+            onRestore(parsed);
+          } catch {
+            toast("That file couldn't be read.");
+          }
+        }} />
+      </Card>
+
+      <Card>
+        <SectionTitle icon={History} title="Restore points" sub="Saved automatically, once a day"
+          right={<Btn variant="soft" size="sm" icon={RotateCcw} onClick={loadSnaps}>Refresh</Btn>} />
+        {!snaps ? (
+          <p className="modal-note" style={{ marginBottom: 0 }}>Checking…</p>
+        ) : !snaps.length ? (
+          <p className="modal-note" style={{ marginBottom: 0 }}>
+            No restore points yet — the first one is saved after a day of use.
+          </p>
+        ) : (
+          <>
+            <div className="snaps">
+              {snaps.map((sn) => (
+                <div className="snap" key={sn.key}>
+                  <div>
+                    <b className="mono">{fmtLong(sn.date)}</b>
+                    <span className="dim">
+                      {sn.counts.prayers} prayer days · {sn.counts.diary} reflections ·
+                      {" "}{sn.counts.habits} habits · {sn.counts.focus} sessions
+                    </span>
+                  </div>
+                  <Btn variant="soft" size="sm" icon={Undo2}
+                    onClick={() => { if (sn.key !== confirmSnap) return setConfirmSnap(sn.key); onRestoreSnapshot(sn.key); setConfirmSnap(null); }}>
+                    {confirmSnap === sn.key ? "Tap again to confirm" : "Roll back"}
+                  </Btn>
+                </div>
+              ))}
+            </div>
+            <p className="modal-note" style={{ margin: "12px 0 0" }}>
+              Rolling back replaces today's records with that day's. Photos aren't stored in restore
+              points to keep them small, so yours are left exactly as they are.
+            </p>
+          </>
+        )}
       </Card>
 
       <Card className="danger-card">
@@ -2911,9 +3410,16 @@ function SettingsModule({ onSignOut, onDelete }) {
 
       <Modal open={delOpen} onClose={() => setDelOpen(false)} title="Delete this account">
         <p className="modal-note">
-          Every prayer record, reflection, habit, session and event goes with it. To confirm, type the email
-          and password for this account.
+          This removes <b>{counts.prayers} prayer days, {counts.diary} reflections, {counts.habits} habits,
+          {" "}{counts.focus} focus sessions</b> and everything else — from this phone, permanently.
+          It's kept on this phone for {TRASH_DAYS} days first, so you can undo it from the sign-in screen —
+          after that it's erased for good.
         </p>
+        <div className="rescue">
+          <ShieldCheck size={15} />
+          <span>Save a backup first and you can load it all back later.</span>
+          <button className="link" onClick={() => { downloadBackup(state); toast("Backup saved to your downloads."); }}>Save a backup</button>
+        </div>
         <Field label="Email"><input className="input" value={del.email} onChange={(e) => { setDel({ ...del, email: e.target.value }); setDelErr(""); }} placeholder={state.account.email} /></Field>
         <Field label="Password"><input className="input" type="password" value={del.password} onChange={(e) => { setDel({ ...del, password: e.target.value }); setDelErr(""); }} /></Field>
         {delErr && <div className="alert"><AlertTriangle size={14} />{delErr}</div>}
@@ -3017,6 +3523,13 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [tab, setTab] = useState("home");
   const [toasts, setToasts] = useState([]);
+  const [justDeleted, setJustDeleted] = useState(false);
+  const [trash, setTrash] = useState(null);
+  const [driveMsg, setDriveMsg] = useState(null);
+  const [cloud, setCloud] = useState(null);     // { token, refresh, userId, email }
+  const [syncing, setSyncing] = useState(false);
+  const pushRef = useRef(null);
+  const snapRef = useRef(null);
   const fired = useRef(new Set());
 
   useEffect(() => {
@@ -3024,11 +3537,25 @@ export default function App() {
     (async () => {
       const saved = await store.get();
       if (!alive) return;
-      const merged = { ...DEFAULT_STATE, ...(saved || {}) };
+      const merged = { ...freshState(), ...(saved || {}) };
       if (merged.account && !merged.account.recovery) merged.account = { ...merged.account, recovery: makeCode() };
       const sleep = {};
       Object.entries(merged.sleep || {}).forEach(([d, v]) => { sleep[d] = Array.isArray(v) ? v : [{ id: `${d}-0`, ...v }]; });
       setState({ ...merged, sleep });
+      store.peekTrash().then((t) => { if (alive) setTrash(t); });
+
+      if (cloudOn()) {
+        loadSession().then(async (sess) => {
+          if (!alive || !sess?.refresh_token) return;
+          try {
+            const fresh = await cloudRefresh(sess.refresh_token);
+            if (!alive) return;
+            await adoptSession(fresh, null, { silent: true });
+          } catch {
+            await clearSession();          // expired — the user signs in again
+          }
+        });
+      }
       setReady(true);
     })();
     return () => { alive = false; };
@@ -3039,7 +3566,30 @@ export default function App() {
   useEffect(() => {
     if (!ready || !state) return;
     clearTimeout(saveRef.current);
-    saveRef.current = setTimeout(() => { store.set(state); }, 500);
+    saveRef.current = setTimeout(() => {
+      store.set(state);
+      if (cloud?.token && state.account) {
+        clearTimeout(pushRef.current);
+        pushRef.current = setTimeout(async () => {
+          try {
+            await cloudPush(cloud.token, cloud.userId, state);
+          } catch {
+            // token may have expired mid-session — refresh once, then retry
+            try {
+              const fresh = await cloudRefresh(cloud.refresh);
+              setCloud((c) => ({ ...c, token: fresh.access_token, refresh: fresh.refresh_token || c.refresh }));
+              await saveSession({ refresh_token: fresh.refresh_token || cloud.refresh });
+              await cloudPush(fresh.access_token, cloud.userId, state);
+            } catch { /* offline — the local copy is still safe, we retry next change */ }
+          }
+        }, 1500);
+      }
+      const stamp = `${state.account?.email || ""}:${today()}`;
+      if (state.account && snapRef.current !== stamp) {
+        snapRef.current = stamp;
+        store.snapshot(state);
+      }
+    }, 500);
     return () => clearTimeout(saveRef.current);
   }, [state, ready]);
 
@@ -3077,13 +3627,172 @@ export default function App() {
     return () => clearInterval(i);
   }, [state?.events, toast]);
 
-  const signOut = () => { update((s) => ({ ...s, session: false })); setTab("home"); };
+  const signOut = async () => {
+    if (cloudOn()) {
+      await clearSession();
+      setCloud(null);
+      await store.wipe();                 // the cloud copy is the real one now
+      setState(freshState());
+    } else {
+      update((s) => ({ ...s, session: false }));
+    }
+    setTab("home");
+  };
   const deleteAccount = async () => {
+    await store.trash(state);      // recoverable for TRASH_DAYS
     await store.wipe();
     fired.current.clear();
-    setState({ ...DEFAULT_STATE });
+    setState(freshState());
     setTab("home");
+    setJustDeleted(true);
     toast("Account deleted. Everything has been cleared.");
+  };
+
+  // Takes a Supabase session, pulls whatever is stored for that account and
+  // merges it with what's on this device. Newer wins; photos stay local.
+  const adoptSession = useCallback(async (sess, nameHint, opts = {}) => {
+    const userId = sess?.user?.id;
+    const email = sess?.user?.email;
+    if (!sess?.access_token || !userId) throw new Error("That sign-in didn't return a valid session.");
+
+    setSyncing(true);
+    try {
+      await saveSession({ refresh_token: sess.refresh_token });
+      setCloud({ token: sess.access_token, refresh: sess.refresh_token, userId, email });
+
+      let remote = null;
+      try { remote = await cloudPull(sess.access_token, userId); } catch { /* first sign-in, nothing stored */ }
+
+      setState((local) => {
+        const base = freshState();
+        const name = nameHint || sess.user?.user_metadata?.name || remote?.data?.account?.name || email.split("@")[0];
+        const hasLocal = local?.account || (local?.diary?.length || Object.keys(local?.prayers || {}).length);
+
+        // photos never leave the device, so keep whatever this phone already has
+        const keepImages = {};
+        (local?.diary || []).forEach((e) => { if (e.images?.length) keepImages[e.id] = e.images; });
+
+        const chosen = remote?.data
+          ? { ...base, ...remote.data,
+              diary: (remote.data.diary || []).map((e) => ({ ...e, images: keepImages[e.id] || [] })) }
+          : hasLocal ? { ...base, ...local } : base;
+
+        return { ...chosen, session: true, account: { name, email, created: chosen.account?.created || today() } };
+      });
+
+      if (!opts.silent) toast(remote?.data ? "Signed in — your records are here." : "Signed in.");
+      setJustDeleted(false);
+      setTab("home");
+    } finally { setSyncing(false); }
+  }, [toast]);
+
+  const changeCloudPassword = async (next) => {
+    if (!cloud?.token) throw new Error("You're not signed in.");
+    await cloudUpdatePassword(cloud.token, next);
+    toast("Password changed.");
+  };
+
+  const undelete = async () => {
+    const t = await store.peekTrash();
+    if (!t) return toast("That recovery window has closed.");
+    const merged = { ...freshState(), ...t.state, session: true };
+    fired.current.clear();
+    setState(merged);
+    await store.emptyTrash();
+    setTrash(null);
+    setJustDeleted(false);
+    setTab("home");
+    toast("Account recovered. Everything is back.");
+  };
+
+  const forgetTrash = async () => {
+    await store.emptyTrash();
+    setTrash(null);
+    toast("Deleted account erased for good.");
+  };
+
+  const restoreSnapshot = async (key) => {
+    const snap = await store.readSnapshot(key);
+    if (!snap) return toast("That restore point couldn't be read.");
+    const keepImages = {};
+    (state.diary || []).forEach((e) => { if (e.images?.length) keepImages[e.id] = e.images; });
+    const merged = {
+      ...freshState(), ...snap, session: true,
+      diary: (snap.diary || []).map((e) => ({ ...e, images: keepImages[e.id] || e.images || [] })),
+    };
+    fired.current.clear();
+    setState(merged);
+    setTab("home");
+    toast("Restored. Your photos were kept as they are.");
+  };
+
+  const driveLink = async () => {
+    setDriveMsg({ kind: "info", text: "Opening the Google account picker…" });
+    try {
+      const email = await driveSignIn();
+      setDriveMsg({ kind: "info", text: `Signed in as ${email}. Uploading first backup…` });
+      await driveUpload(state);
+      update((st) => ({ ...st, drive: { ...st.drive, email, lastBackup: Date.now() } }));
+      setDriveMsg({ kind: "ok", text: `Linked to ${email}. First backup saved.` });
+      toast("Google Drive linked.");
+    } catch (e) {
+      // shown in the card, not a toast, so it can be read and screenshotted
+      setDriveMsg({ kind: "err", text: e?.message || String(e) || "Couldn't link Google Drive." });
+    }
+  };
+
+  const driveUnlink = async () => {
+    await driveSignOut();
+    update((st) => ({ ...st, drive: { email: "", lastBackup: 0, auto: true } }));
+    toast("Drive unlinked. The backup file stays in your Drive.");
+  };
+
+  const driveBackup = async (quiet = false) => {
+    try {
+      await driveUpload(state);
+      update((st) => ({ ...st, drive: { ...st.drive, lastBackup: Date.now() } }));
+      if (!quiet) setDriveMsg({ kind: "ok", text: "Backed up to your Drive." });
+      return true;
+    } catch (e) {
+      if (!quiet) setDriveMsg({ kind: "err", text: e?.message || String(e) || "Backup failed." });
+      return false;
+    }
+  };
+
+  const driveRestore = async () => {
+    try {
+      const found = await driveDownload();
+      if (!found) { setDriveMsg({ kind: "err", text: "No backup found in that Google account." }); return; }
+      const merged = { ...freshState(), ...found.data, session: true };
+      if (merged.account && !merged.account.recovery) merged.account.recovery = makeCode();
+      fired.current.clear();
+      setState(merged);
+      setJustDeleted(false);
+      setTab("home");
+      setDriveMsg({ kind: "ok", text: `Restored from ${fmtShort(iso(new Date(found.modifiedTime)))}.` });
+      toast("Restored from Drive.");
+    } catch (e) {
+      setDriveMsg({ kind: "err", text: e?.message || String(e) || "Couldn't restore from Drive." });
+    }
+  };
+
+  // quiet daily upload once linked
+  useEffect(() => {
+    if (!ready || !state?.account || !state.drive?.email || !state.drive.auto) return;
+    if (Date.now() - (state.drive.lastBackup || 0) < 86400000) return;
+    const id = setTimeout(() => { driveBackup(true); }, 6000);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, state?.account, state?.drive?.email, state?.drive?.auto, state?.drive?.lastBackup]);
+
+  const restoreBackup = (parsed) => {
+    const merged = { ...freshState(), ...parsed, session: true };
+    if (merged.account && !merged.account.recovery) merged.account.recovery = makeCode();
+    fired.current.clear();
+    setState(merged);
+    setJustDeleted(false);
+    setTab("home");
+    toast("Backup restored.");
   };
 
   if (!ready || !state) {
@@ -3110,7 +3819,12 @@ export default function App() {
           <style>{CSS}</style>
           <AuthScreen
             account={state.account}
-            onSignup={(acc) => update((s) => ({ ...s, account: acc, session: true }))}
+            justDeleted={justDeleted}
+            trash={trash}
+            onUndelete={undelete}
+            onCloudAuth={adoptSession}
+            onRestore={restoreBackup}
+            onSignup={(acc) => { setJustDeleted(false); update((s) => ({ ...s, account: acc, session: true })); }}
             onLogin={() => update((s) => ({ ...s, session: true }))}
           />
           <Toasts list={toasts} />
@@ -3134,7 +3848,13 @@ export default function App() {
               {tab === "diary" && <DiaryModule />}
               {tab === "focus" && <FocusModule />}
               {tab === "schedule" && <ScheduleModule />}
-              {tab === "settings" && <SettingsModule onSignOut={signOut} onDelete={deleteAccount} />}
+              {tab === "settings" && <SettingsModule
+                  onSignOut={signOut} onDelete={deleteAccount}
+                  onRestore={restoreBackup} onRestoreSnapshot={restoreSnapshot}
+                  syncing={syncing} onChangeCloudPassword={changeCloudPassword}
+                  onDriveLink={driveLink} onDriveUnlink={driveUnlink}
+                  onDriveBackup={driveBackup} onDriveRestore={driveRestore}
+                  driveMsg={driveMsg} onClearDriveMsg={() => setDriveMsg(null)} />}
             </div>
           </main>
         </div>
@@ -3749,4 +4469,21 @@ const CSS = `
   .tgt-row { gap: 7px; }
 }
 .card-grat { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; margin-top: 8px; }
+.notice { display: flex; gap: 11px; align-items: flex-start; padding: 13px 14px; border-radius: 13px; border: 1px solid var(--border); background: var(--surface2); margin-bottom: 14px; }
+.notice svg { color: var(--accent); flex: none; margin-top: 2px; }
+.notice b { font-size: 13px; }
+.notice p { font-size: 12.5px; color: var(--muted); line-height: 1.55; margin: 4px 0 7px; }
+.rescue { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; padding: 11px 13px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface2); font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
+.rescue svg { color: var(--accent); flex: none; }
+.notice-save { border-color: var(--accent); }
+.snaps { display: flex; flex-direction: column; gap: 8px; }
+.snap { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 13px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); flex-wrap: wrap; }
+.snap b { display: block; font-size: 12.5px; }
+.snap .dim { display: block; font-size: 11.5px; margin-top: 3px; }
+.dmsg { display: flex; align-items: flex-start; gap: 9px; padding: 11px 13px; border-radius: 12px; font-size: 12.5px; line-height: 1.5; margin-bottom: 12px; border: 1px solid var(--border); background: var(--surface2); }
+.dmsg svg { flex: none; margin-top: 1px; }
+.dmsg span { flex: 1; word-break: break-word; }
+.dmsg button { border: 0; background: none; color: var(--muted); padding: 0; display: grid; place-items: center; }
+.dmsg-err { border-color: #EF444455; background: #EF44441A; color: #F87171; }
+.dmsg-ok { border-color: var(--accent); color: var(--accent); }
 `;

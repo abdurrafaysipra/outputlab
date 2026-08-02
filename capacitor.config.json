@@ -2,10 +2,13 @@
   "appId": "com.abdulrafay.outputlab",
   "appName": "OutputLab",
   "webDir": "dist",
-  "android": {
-    "backgroundColor": "#E9F4F9"
-  },
-  "server": {
-    "androidScheme": "https"
+  "android": { "backgroundColor": "#000000" },
+  "server": { "androidScheme": "https" },
+  "plugins": {
+    "GoogleAuth": {
+      "scopes": ["https://www.googleapis.com/auth/drive.appdata"],
+      "serverClientId": "423323628461-mp6nffvthfa185033m2fs2o4s4f4uoos.apps.googleusercontent.com",
+      "forceCodeForRefreshToken": true
+    }
   }
 }
