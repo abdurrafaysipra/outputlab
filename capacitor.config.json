@@ -1,0 +1,11 @@
+{
+  "appId": "com.abdulrafay.outputlab",
+  "appName": "OutputLab",
+  "webDir": "dist",
+  "android": {
+    "backgroundColor": "#E9F4F9"
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
