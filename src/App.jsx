@@ -3267,10 +3267,18 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
     toast("Password changed.");
   };
 
-  const confirmDelete = () => {
-    if (del.email.trim().toLowerCase() !== state.account.email) return setDelErr("That email doesn't match this account.");
-    if (scramble(del.password) !== state.account.pass) return setDelErr("That password is wrong.");
-    onDelete();
+  const [deleting, setDeleting] = useState(false);
+  const confirmDelete = async () => {
+    if (del.email.trim().toLowerCase() !== state.account.email)
+      return setDelErr("That email doesn't match this account.");
+    if (!del.password) return setDelErr("Enter your password to confirm.");
+    setDelErr("");
+    setDeleting(true);
+    try {
+      await onDelete(del.password);          // verifies with the server in cloud mode
+    } catch (e) {
+      setDelErr(String(e?.message || e));
+    } finally { setDeleting(false); }
   };
 
   const counts = {
@@ -3412,8 +3420,9 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
         <p className="modal-note">
           This removes <b>{counts.prayers} prayer days, {counts.diary} reflections, {counts.habits} habits,
           {" "}{counts.focus} focus sessions</b> and everything else — from this phone, permanently.
-          It's kept on this phone for {TRASH_DAYS} days first, so you can undo it from the sign-in screen —
-          after that it's erased for good.
+          {cloudOn()
+            ? `Your account and everything in it are removed from the server straight away. A copy stays on this phone for ${TRASH_DAYS} days, so you can undo it from the sign-in screen — after that it's gone for good.`
+            : `It's kept on this phone for ${TRASH_DAYS} days first, so you can undo it from the sign-in screen — after that it's erased for good.`}
         </p>
         <div className="rescue">
           <ShieldCheck size={15} />
@@ -3426,7 +3435,7 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
         <div className="modal-actions">
           <span className="spacer" />
           <Btn variant="soft" onClick={() => setDelOpen(false)}>Keep my account</Btn>
-          <Btn variant="danger" icon={Trash2} onClick={confirmDelete}>Delete permanently</Btn>
+          <Btn variant="danger" icon={Trash2} onClick={confirmDelete} disabled={deleting}>{deleting ? "Deleting…" : "Delete permanently"}</Btn>
         </div>
       </Modal>
     </div>
@@ -3638,8 +3647,23 @@ export default function App() {
     }
     setTab("home");
   };
-  const deleteAccount = async () => {
-    await store.trash(state);      // recoverable for TRASH_DAYS
+  const deleteAccount = async (password) => {
+    if (cloudOn()) {
+      // prove it's really them before destroying anything
+      const sess = await cloudSignIn(state.account.email, password);
+      const token = sess?.access_token;
+      if (!token) throw new Error("That password is wrong.");
+      try {
+        await cloudCall("/rest/v1/rpc/delete_own_account", { method: "POST", body: "{}" }, token);
+      } catch {
+        // if the helper isn't installed, at least remove their data
+        await cloudCall(`/rest/v1/app_state?user_id=eq.${cloud?.userId || sess.user.id}`,
+          { method: "DELETE", headers: { Prefer: "return=minimal" } }, token);
+      }
+      await clearSession();
+      setCloud(null);
+    }
+    await store.trash(state);      // recoverable on this phone for TRASH_DAYS
     await store.wipe();
     fired.current.clear();
     setState(freshState());
