@@ -221,7 +221,42 @@ function downloadBackup(state) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
+/* ---- passwords ----
+ * scramble() is base64, which is encoding, not hashing — anyone holding a
+ * backup file could read the password straight back out. It stays only so
+ * that accounts created before this change can still sign in; the first
+ * successful sign-in quietly re-saves them in the hashed form below. */
 const scramble = (s) => { try { return btoa(unescape(encodeURIComponent("ar$" + s))); } catch { return "ar$" + s; } };
+
+const PASS_V2 = "s2$";
+const PASS_ITER = 120000;
+const toHex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const subtle = () => (typeof crypto !== "undefined" && crypto.subtle) || null;
+
+// Salted PBKDF2-SHA256. The salt is stored alongside the hash, which is fine
+// — its job is to make one precomputed table per account instead of one for
+// everybody. Format: s2$<salt>$<hash>
+async function hashPass(password, saltHex) {
+  const c = subtle();
+  if (!c) return scramble(password);        // insecure context: no worse than before
+  const salt = saltHex || toHex(crypto.getRandomValues(new Uint8Array(16)));
+  const enc = new TextEncoder();
+  const key = await c.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await c.deriveBits(
+    { name: "PBKDF2", salt: enc.encode(salt), iterations: PASS_ITER, hash: "SHA-256" }, key, 256);
+  return PASS_V2 + salt + "$" + toHex(bits);
+}
+
+async function verifyPass(password, stored) {
+  if (!stored) return false;
+  if (stored.startsWith(PASS_V2)) {
+    const salt = stored.split("$")[1];
+    return (await hashPass(password, salt)) === stored;
+  }
+  return scramble(password) === stored;     // an account from before the change
+}
+
+const isLegacyPass = (stored) => !!stored && !stored.startsWith(PASS_V2);
 
 /* ============================ STORAGE ============================= */
 
@@ -240,17 +275,37 @@ const cloudOn = () => !!(SUPABASE_URL && SUPABASE_ANON_KEY);
 
 const SESSION_KEY = "ar_companion_session";
 
+// How long to wait after the last change before uploading. The whole state
+// goes up on every push, so a short window means a long reflection is sent
+// again after each pause in typing. The device copy still saves immediately.
+const PUSH_DELAY = 8000;
+
 const authHeaders = (token) => ({
   "Content-Type": "application/json",
   apikey: SUPABASE_ANON_KEY,
-  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  // Supabase wants a Bearer token on every request. With no user signed in
+  // yet the publishable key stands in for one — without this the newer
+  // "sb_publishable_…" keys are rejected before the request is even read.
+  Authorization: `Bearer ${token || SUPABASE_ANON_KEY}`,
 });
 
+/* Thrown when the request never reached Supabase at all — offline, DNS,
+ * a blocked sandbox, a CORS wall. Tagged so callers can tell it apart from
+ * a real answer like "wrong password". */
+const offlineError = () => Object.assign(
+  new Error("Couldn't reach the server."), { offline: true }
+);
+
 async function cloudCall(path, opts = {}, token) {
-  const res = await fetch(`${SUPABASE_URL}${path}`, {
-    ...opts,
-    headers: { ...authHeaders(token), ...(opts.headers || {}) },
-  });
+  let res;
+  try {
+    res = await fetch(`${SUPABASE_URL}${path}`, {
+      ...opts,
+      headers: { ...authHeaders(token), ...(opts.headers || {}) },
+    });
+  } catch {
+    throw offlineError();
+  }
   const text = await res.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
@@ -309,15 +364,76 @@ async function cloudPull(token, userId) {
   return rows?.[0] || null;
 }
 
-async function cloudPush(token, userId, state) {
+// Everything the server is told about, as a string. Built separately from the
+// send so the caller can compare it against the last one and skip a pointless
+// upload — most state changes (open tab, timer tick, theme) don't touch it.
+function cloudPayload(state) {
   // photos stay on the device — base64 images would bloat every sync
-  const payload = { ...state, session: false, drive: undefined,
-    diary: (state.diary || []).map((e) => ({ ...e, images: [] })) };
+  return JSON.stringify({ ...state, session: false, drive: undefined,
+    diary: (state.diary || []).map((e) => ({ ...e, images: [] })) });
+}
+
+// Just the timestamp, not the records — cheap enough to check before every
+// upload to see whether another device has written in the meantime.
+async function cloudStamp(token, userId) {
+  const rows = await cloudCall(
+    `/rest/v1/app_state?user_id=eq.${userId}&select=updated_at`, {}, token);
+  return rows?.[0]?.updated_at || null;
+}
+
+async function cloudPush(token, userId, payloadStr) {
+  const stamp = new Date().toISOString();
   await cloudCall("/rest/v1/app_state", {
     method: "POST",
     headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify({ user_id: userId, data: payload, updated_at: new Date().toISOString() }),
+    body: JSON.stringify({ user_id: userId, data: JSON.parse(payloadStr), updated_at: stamp }),
   }, token);
+  return stamp;
+}
+
+/* ---- merging two copies of the same account ----
+ * The old behaviour let one whole copy win, so anything written on this
+ * device since its last upload vanished. This unions the two record by
+ * record instead. Where both sides hold the same record the remote one
+ * wins, which keeps the previous resolution for genuine conflicts. */
+
+const byId = (arr) => {
+  const m = {};
+  (arr || []).forEach((x) => { if (x && x.id != null) m[x.id] = x; });
+  return m;
+};
+// Anything without an id can't be matched up, so it's carried through from
+// both sides rather than dropped. Nothing should be in that state, but a
+// merge is the wrong place to find out.
+const noId = (arr) => (arr || []).filter((x) => x && x.id == null);
+const mergeById = (a, b) => [...Object.values({ ...byId(a), ...byId(b) }), ...noId(a), ...noId(b)];
+const mergeMap = (a, b) => ({ ...(a || {}), ...(b || {}) });
+const mergeLogs = (a, b) => {
+  const out = { ...(a || {}) };
+  Object.entries(b || {}).forEach(([hid, days]) => { out[hid] = { ...(out[hid] || {}), ...days }; });
+  return out;
+};
+const mergeSleep = (a, b) => {
+  const out = { ...(a || {}) };
+  Object.entries(b || {}).forEach(([d, arr]) => { out[d] = mergeById(out[d], arr); });
+  return out;
+};
+
+function mergeStates(local, remote) {
+  const base = freshState();
+  const L = { ...base, ...(local || {}) };
+  const R = { ...base, ...(remote || {}) };
+  return {
+    ...L, ...R,                                  // settings and goals: remote wins
+    prayers: mergeMap(L.prayers, R.prayers),
+    quran: mergeMap(L.quran, R.quran),
+    habits: mergeById(L.habits, R.habits),
+    habitLogs: mergeLogs(L.habitLogs, R.habitLogs),
+    sleep: mergeSleep(L.sleep, R.sleep),
+    diary: mergeById(L.diary, R.diary),
+    study: mergeById(L.study, R.study),
+    events: mergeById(L.events, R.events),
+  };
 }
 
 /* ---- session kept on the device so the app opens signed in ---- */
@@ -378,7 +494,16 @@ async function rawGet(k) {
 }
 async function rawSet(k, v) {
   memFallback[k] = v;
-  try { if (typeof window !== "undefined" && window.storage) await window.storage.set(k, v, false); } catch { /* memory only */ }
+  // Returns false when the value only made it into memory — quota exceeded,
+  // storage disabled, private browsing. The caller has to know, because a
+  // memory-only copy disappears the moment the app is closed.
+  try {
+    if (typeof window !== "undefined" && window.storage) {
+      await window.storage.set(k, v, false);
+      return true;
+    }
+    return false;
+  } catch { return false; }
 }
 async function rawDel(k) {
   delete memFallback[k];
@@ -406,7 +531,7 @@ const store = {
     const v = await rawGet(KEY);
     try { return v ? JSON.parse(v) : null; } catch { return null; }
   },
-  async set(obj) { await rawSet(KEY, JSON.stringify(obj)); },
+  async set(obj) { return rawSet(KEY, JSON.stringify(obj)); },
   async wipe() { await rawDel(KEY); },
 
   /* ---- soft delete: nothing is really gone until the grace period ends ---- */
@@ -811,6 +936,35 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
   const set = (k) => (e) => { setF((p) => ({ ...p, [k]: e.target.value })); setErr(""); setNote(""); };
   const setR = (k) => (e) => { setRf((p) => ({ ...p, [k]: e.target.value })); setRErr(""); };
 
+  /* ---------- device-only path ----------
+   * Used when no Supabase keys are set, and as a landing place when the
+   * server can't be reached, so nobody is locked out of their own app. */
+  const localSubmit = async (email, offline) => {
+    if (mode === "signup") {
+      if (f.name.trim().length < 2) return setErr("Enter a name with at least 2 characters.");
+      if (f.password !== f.confirm) return setErr("The two passwords don't match.");
+      if (offline) setNote("Couldn't reach the server, so this account is being set up on this device. It syncs the next time you're connected.");
+      setPending({ name: f.name.trim(), email, pass: await hashPass(f.password), created: today(), recovery: makeCode() });
+      return;
+    }
+    if (!account) return setErr(
+      offline ? "Couldn't reach the server, and there's no copy of this account on this device yet. Try again once you're connected."
+        : trash ? "That account was deleted — use \u201cBring it all back\u201d above to recover it."
+        : "There's no account on this device yet — create one first.");
+    if (email !== account.email) return setErr(offline
+      ? "Couldn't reach the server, and that email doesn't match the account saved on this device."
+      : "No account found for that email.");
+    if (!(await verifyPass(f.password, account.pass))) return setErr("That password is incorrect.");
+    // Right here is the only moment the plaintext is known, so an account
+    // still stored the old way is re-saved hashed. Nobody is locked out.
+    if (isLegacyPass(account.pass)) {
+      const upgraded = await hashPass(f.password);
+      update((s) => ({ ...s, account: { ...s.account, pass: upgraded } }));
+    }
+    if (offline) setNote("Signed in from the copy on this device — changes sync once you're connected.");
+    onLogin();
+  };
+
   const submit = async () => {
     const email = f.email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setErr("That email address isn't valid.");
@@ -835,28 +989,16 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
           await onCloudAuth(sess, null);
         }
       } catch (e) {
+        if (e?.offline) { await localSubmit(email, true); return; }
         const m = String(e?.message || e);
         setErr(/invalid login/i.test(m) ? "That email and password don't match an account."
           : /already registered|already been registered/i.test(m) ? "There's already an account with that email — sign in instead."
-          : /Failed to fetch|NetworkError|network/i.test(m) ? "No connection. Check your internet and try again."
           : m);
       } finally { setBusy(false); }
       return;
     }
 
-    /* ---------- device-only fallback ---------- */
-    if (mode === "signup") {
-      if (f.name.trim().length < 2) return setErr("Enter a name with at least 2 characters.");
-      if (f.password !== f.confirm) return setErr("The two passwords don't match.");
-      setPending({ name: f.name.trim(), email, pass: scramble(f.password), created: today(), recovery: makeCode() });
-    } else {
-      if (!account) return setErr(trash
-        ? "That account was deleted — use \u201cBring it all back\u201d above to recover it."
-        : "There's no account on this device yet — create one first.");
-      if (email !== account.email) return setErr("No account found for that email.");
-      if (scramble(f.password) !== account.pass) return setErr("That password is incorrect.");
-      onLogin();
-    }
+    await localSubmit(email, false);
   };
 
   const sendReset = async () => {
@@ -871,13 +1013,14 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
     finally { setBusy(false); }
   };
 
-  const doLocalReset = () => {
+  const doLocalReset = async () => {
     if (!account) return setRErr("There's no account on this device to reset.");
     if (rf.email.trim().toLowerCase() !== account.email) return setRErr("No account found for that email.");
     if (rf.code.trim().toUpperCase() !== (account.recovery || "")) return setRErr("That recovery code doesn't match.");
     if (rf.next.length < 6) return setRErr("New passwords need at least 6 characters.");
     if (rf.next !== rf.confirm) return setRErr("The two passwords don't match.");
-    update((s) => ({ ...s, account: { ...s.account, pass: scramble(rf.next) } }));
+    const next = await hashPass(rf.next);
+    update((s) => ({ ...s, account: { ...s.account, pass: next } }));
     setResetOpen(false);
     setRf({ email: "", code: "", next: "", confirm: "" });
     setF((p) => ({ ...p, password: "" }));
@@ -971,7 +1114,9 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
           {mode === "login" && (
             <p className="auth-fine">
               <button className="link" onClick={() => {
-                if (cloudOn()) return sendReset();
+                // a device-held account has no server to email it a link,
+                // but it does have the recovery code shown at signup
+                if (cloudOn() && !account?.pass) return sendReset();
                 setRf({ email: account?.email || "", code: "", next: "", confirm: "" });
                 setRErr(""); setResetOpen(true);
               }}>Forgot your password?</button>
@@ -1052,7 +1197,7 @@ function Dashboard({ go }) {
 
   const balance = [
     { area: "Salah", v: prayerScore(t) },
-    { area: "Quran", v: clamp(Math.round(((state.quran[t]?.[state.quranGoal.unit] || 0) / (state.quranGoal.amount || 1)) * 100), 0, 100) },
+    { area: "Quran", v: quranGoalPct(state.quran[t], state.quranGoal) },
     { area: "Habits", v: habitPct(t) },
     { area: "Focus", v: clamp(Math.round((studyMins(t) / (state.studyGoal || 60)) * 100), 0, 100) },
     { area: "Sleep", v: clamp(Math.round((sleepH(t) / (state.sleepGoal || 8)) * 100), 0, 100) },
@@ -1413,6 +1558,19 @@ const QURAN_UNITS = [
   { id: "juz", label: "Juz", step: 0.25 },
 ];
 
+/* The three units all measure the same reading, so express each one in
+ * pages of the Madani mushaf — 604 pages, 540 ruku, 30 juz — and add them
+ * up. A day counts toward the goal however it happened to be recorded,
+ * not only in whichever unit the goal is set in. */
+const PAGES_PER = { pages: 1, ruku: 604 / 540, juz: 604 / 30 };
+
+const quranGoalPct = (rec, goal) => {
+  const target = (goal?.amount || 0) * (PAGES_PER[goal?.unit] || 1);
+  if (!target) return 0;
+  const done = QURAN_UNITS.reduce((sum, u) => sum + (rec?.[u.id] || 0) * PAGES_PER[u.id], 0);
+  return clamp(Math.round((done / target) * 100), 0, 100);
+};
+
 function QuranTracker({ date, onHistory }) {
   const { state, update, theme } = useApp();
   const ct = useChartTheme();
@@ -1436,7 +1594,7 @@ function QuranTracker({ date, onHistory }) {
     ruku: state.quran[d]?.ruku || 0,
     juz: state.quran[d]?.juz || 0,
   }));
-  const goalPct = clamp(Math.round(((rec[state.quranGoal.unit] || 0) / (state.quranGoal.amount || 1)) * 100), 0, 100);
+  const goalPct = quranGoalPct(rec, state.quranGoal);
   const total = Object.values(state.quran).reduce((a, b) => ({
     pages: a.pages + (b.pages || 0), ruku: a.ruku + (b.ruku || 0), juz: +(a.juz + (b.juz || 0)).toFixed(2),
   }), { pages: 0, ruku: 0, juz: 0 });
@@ -1598,7 +1756,7 @@ function QuranHistory({ onBack }) {
               <tbody>
                 {dates.map((d) => {
                   const r = state.quran[d];
-                  const pct = clamp(Math.round(((r[state.quranGoal.unit] || 0) / (state.quranGoal.amount || 1)) * 100), 0, 100);
+                  const pct = quranGoalPct(r, state.quranGoal);
                   return (
                     <tr key={d}>
                       <td className="mono nowrap">{fmtShort(d)} <span className="dim">{DOW[parseISO(d).getDay()]}</span></td>
@@ -1822,11 +1980,23 @@ function HabitsModule() {
 }
 
 function HabitDetail({ habit, onBack, onToggle, onDelete }) {
-  const { state, theme } = useApp();
+  const { state, theme, update, toast } = useApp();
   const ct = useChartTheme();
   const logs = state.habitLogs[habit.id] || {};
   const Icon = HABIT_ICONS[habit.icon] || Target;
   const t = today();
+
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState(habit.name);
+
+  const saveName = () => {
+    const name = draft.trim();
+    if (!name) return setDraft(habit.name);       // an empty name isn't a name
+    setRenaming(false);
+    if (name === habit.name) return;
+    update((s) => ({ ...s, habits: s.habits.map((h) => (h.id === habit.id ? { ...h, name } : h)) }));
+    toast("Habit renamed.");
+  };
 
   const cur = streakFor(logs);
   const best = bestStreak(logs);
@@ -1862,8 +2032,24 @@ function HabitDetail({ habit, onBack, onToggle, onDelete }) {
       <Card>
         <div className="detail-head">
           <span className="detail-ico" style={{ background: `${habit.color}1F`, color: habit.color }}><Icon size={26} strokeWidth={1.9} /></span>
-          <div>
-            <h2 className="detail-name">{habit.name}</h2>
+          <div className="detail-id">
+            {renaming ? (
+              <div className="rename-row">
+                <input className="input rename-input" value={draft} autoFocus maxLength={60}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") saveName();
+                    if (e.key === "Escape") { setDraft(habit.name); setRenaming(false); }
+                  }} />
+                <IconBtn icon={Check} label="Save the new name" onClick={saveName} />
+                <IconBtn icon={X} label="Keep the old name" onClick={() => { setDraft(habit.name); setRenaming(false); }} />
+              </div>
+            ) : (
+              <div className="rename-row">
+                <h2 className="detail-name">{habit.name}</h2>
+                <IconBtn icon={Pencil} label="Rename this habit" onClick={() => { setDraft(habit.name); setRenaming(true); }} />
+              </div>
+            )}
             <p className="detail-note">{habit.note || `Kept since ${fmtShort(habit.created)}`}</p>
           </div>
           <button className={`habit-check big ${logs[t] ? "on" : ""}`} style={logs[t] ? { background: habit.color, borderColor: habit.color } : undefined}
@@ -2156,12 +2342,65 @@ const toHtml = (v) => {
   if (/<[a-z][\s\S]*>/i.test(v)) return v;
   return v.split("\n").map((l) => l || "<br>").join("<br>");
 };
+/* Reflection bodies are stored as HTML and written straight back into the
+ * page. That's fine for text this app produced, but a backup file is just a
+ * JSON file a person can be handed, and loading one would run whatever
+ * markup it contained. Everything the editor can legitimately produce is on
+ * the list below; anything else is unwrapped or dropped. */
+const HTML_OK_TAGS = new Set(["B", "STRONG", "I", "EM", "U", "S", "STRIKE", "DEL", "BR", "P", "DIV",
+  "UL", "OL", "LI", "BLOCKQUOTE", "SPAN", "MARK", "FONT", "H1", "H2", "H3", "A"]);
+const HTML_DROP_TAGS = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "LINK", "META",
+  "IMG", "SVG", "VIDEO", "AUDIO", "FORM", "INPUT", "BUTTON"]);
+const STYLE_OK = /^(background-color|background|color|font-weight|font-style|text-decoration)$/i;
+
+function sanitizeHtml(html) {
+  if (!html) return "";
+  if (typeof document === "undefined") return String(html).replace(/<[^>]*>/g, "");
+  let doc;
+  try { doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html"); }
+  catch { return String(html).replace(/<[^>]*>/g, ""); }
+
+  const walk = (node) => {
+    [...node.childNodes].forEach((el) => {
+      if (el.nodeType === 3) return;                       // text is always fine
+      if (el.nodeType !== 1) { el.remove(); return; }       // comments, etc.
+      if (HTML_DROP_TAGS.has(el.tagName)) { el.remove(); return; }
+      if (!HTML_OK_TAGS.has(el.tagName)) {                  // unknown tag: keep the words
+        while (el.firstChild) node.insertBefore(el.firstChild, el);
+        el.remove();
+        return;
+      }
+      [...el.attributes].forEach((a) => {
+        const n = a.name.toLowerCase();
+        if (n === "style") {
+          // keep only the declarations the toolbar sets
+          const safe = a.value.split(";").map((d) => d.trim()).filter((d) => STYLE_OK.test(d.split(":")[0] || ""));
+          if (safe.length) el.setAttribute("style", safe.join("; ")); else el.removeAttribute("style");
+          return;
+        }
+        if (n === "href" && el.tagName === "A") {
+          if (!/^(https?:|mailto:)/i.test(a.value.trim())) el.removeAttribute("href");   // no javascript:
+          else { el.setAttribute("rel", "noopener noreferrer"); el.setAttribute("target", "_blank"); }
+          return;
+        }
+        if (n === "color" || n === "face") return;
+        el.removeAttribute(a.name);            // every on* handler goes here
+      });
+      walk(el);
+    });
+  };
+  walk(doc.body);
+  return doc.body.innerHTML;
+}
+
 const stripHtml = (v) => {
   if (!v) return "";
   if (typeof document === "undefined") return v.replace(/<[^>]*>/g, " ");
-  const d = document.createElement("div");
-  d.innerHTML = v;
-  return (d.textContent || "").replace(/\s+/g, " ").trim();
+  let doc;
+  // parsed, not assigned to a live element, so nothing in it can load or run
+  try { doc = new DOMParser().parseFromString(`<body>${v}</body>`, "text/html"); }
+  catch { return v.replace(/<[^>]*>/g, " "); }
+  return (doc.body.textContent || "").replace(/\s+/g, " ").trim();
 };
 
 async function shrinkImage(file, max = 820, quality = 0.62) {
@@ -2194,8 +2433,9 @@ function RichEditor({ initialHtml, onChange, placeholder, dt, big }) {
   // set once on mount only — writing to innerHTML on every render would
   // collapse the caret to the start of the box on every keystroke
   useEffect(() => {
-    if (ref.current && ref.current.innerHTML !== (initialHtml || "")) {
-      ref.current.innerHTML = initialHtml || "";
+    if (ref.current) {
+      const clean = sanitizeHtml(initialHtml || "");
+      if (ref.current.innerHTML !== clean) ref.current.innerHTML = clean;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2492,15 +2732,6 @@ function DiaryModule() {
                 onClick={() => setExpanded((v) => !v)} />
             </div>
 
-            <button className="ed-prompt" onClick={() => {
-              const q = promptFor(editor.date);
-              setEditor((cur) => ({ ...cur, body: (cur.body || "") + `<p><em>${q}</em></p><p><br></p>` }));
-              toast("Prompt added — write underneath it.");
-            }}>
-              <Sparkles size={14} />
-              <span>{promptFor(editor.date)}</span>
-            </button>
-
             <div className="two-col">
               <Field label="Date">
                 <input className="input" type="date" value={editor.date}
@@ -2552,29 +2783,23 @@ function DiaryModule() {
               <span className="ed-count mono dim">{stripHtml(bodyRef.current || editor.body).split(" ").filter(Boolean).length} words</span>
             </div>
 
-            <Field label="Photos" hint="Resized and kept on this device — up to eight">
-              <div className="pic-row">
-                {(editor.images || []).map((src, i) => (
-                  <div className="pic" key={i}>
-                    <img src={src} alt="" />
-                    <button onClick={() => setEditor({ ...editor, images: editor.images.filter((_, j) => j !== i) })}
-                      aria-label="Remove photo"><X size={12} strokeWidth={3} /></button>
-                  </div>
-                ))}
-                {(editor.images || []).length < 8 && (
-                  <button className="pic-add" onClick={() => fileRef.current?.click()}>
-                    <Camera size={18} /><span>Add photos</span>
-                  </button>
-                )}
-                <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={async (ev) => {
-                  const files = Array.from(ev.target.files || []).slice(0, 8 - (editor.images || []).length);
-                  const shrunk = [];
-                  for (const f of files) { try { shrunk.push(await shrinkImage(f)); } catch { /* skip unreadable file */ } }
-                  setEditor((cur) => ({ ...cur, images: [...(cur.images || []), ...shrunk] }));
-                  ev.target.value = "";
-                }} />
-              </div>
-            </Field>
+            {/* Adding photos is switched off: each one is held as base64 in
+              * this device's storage, which is capped at a few megabytes, and
+              * filling it makes every later save fail. Anything already saved
+              * still shows here so it can be seen and cleared. */}
+            {!!(editor.images || []).length && (
+              <Field label="Photos" hint="Kept on this device — new photos can no longer be added">
+                <div className="pic-row">
+                  {(editor.images || []).map((src, i) => (
+                    <div className="pic" key={i}>
+                      <img src={src} alt="" />
+                      <button onClick={() => setEditor({ ...editor, images: editor.images.filter((_, j) => j !== i) })}
+                        aria-label="Remove photo"><X size={12} strokeWidth={3} /></button>
+                    </div>
+                  ))}
+                </div>
+              </Field>
+            )}
 
             <Field label="Three good things" hint="Small ones count — they're the point">
               <div className="tgt">
@@ -3247,8 +3472,12 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
   const [del, setDel] = useState({ email: "", password: "" });
   const [delErr, setDelErr] = useState("");
 
+  // Only accounts held on this device carry a password of their own. A cloud
+  // account's password lives with the server, which verifies it there instead.
+  const localAccount = !!state.account?.pass;
+
   const changePassword = async () => {
-    if (cloudOn()) {
+    if (!localAccount) {
       if (pw.next.length < 6) return setPwErr("New passwords need at least 6 characters.");
       if (pw.next !== pw.confirm) return setPwErr("The two new passwords don't match.");
       try {
@@ -3258,10 +3487,12 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
       } catch (e) { setPwErr(String(e?.message || e)); }
       return;
     }
-    if (scramble(pw.current) !== state.account.pass) return setPwErr("Your current password is wrong.");
+    if (!pw.current) return setPwErr("Enter your current password first.");
+    if (!(await verifyPass(pw.current, state.account.pass))) return setPwErr("Your current password is wrong.");
     if (pw.next.length < 6) return setPwErr("New passwords need at least 6 characters.");
     if (pw.next !== pw.confirm) return setPwErr("The two new passwords don't match.");
-    update((s) => ({ ...s, account: { ...s.account, pass: scramble(pw.next) } }));
+    const nextPass = await hashPass(pw.next);
+    update((s) => ({ ...s, account: { ...s.account, pass: nextPass } }));
     setPw({ current: "", next: "", confirm: "" });
     setPwErr("");
     toast("Password changed.");
@@ -3311,7 +3542,7 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
 
         <Card>
           <SectionTitle icon={KeyRound} title="Change password" sub="You'll use the new one next time you sign in" />
-          {!cloudOn() && <Field label="Current password"><input className="input" type="password" value={pw.current} onChange={(e) => { setPw({ ...pw, current: e.target.value }); setPwErr(""); }} /></Field>}
+          {localAccount && <Field label="Current password"><input className="input" type="password" value={pw.current} onChange={(e) => { setPw({ ...pw, current: e.target.value }); setPwErr(""); }} /></Field>}
           <div className="two-col">
             <Field label="New password"><input className="input" type="password" value={pw.next} onChange={(e) => { setPw({ ...pw, next: e.target.value }); setPwErr(""); }} /></Field>
             <Field label="Confirm new"><input className="input" type="password" value={pw.confirm} onChange={(e) => { setPw({ ...pw, confirm: e.target.value }); setPwErr(""); }} /></Field>
@@ -3331,13 +3562,17 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
             <p className="acct-n">{state.account.name}</p>
             <p className="acct-e mono">{state.account.email}</p>
             <p className="acct-s dim">Keeping records since {fmtShort(state.account.created)}</p>
-            {cloudOn() && (
+            {!localAccount && cloudOn() && (
               <p className="acct-s dim" style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <Cloud size={12} />
                 {syncing ? "Syncing…" : "Saved to your account — sign in on any phone"}
               </p>
             )}
-            {!cloudOn() && <p className="acct-s dim">
+            {/* The code is shown for any account held on this device — those
+              * are exactly the accounts the code can unlock. It was previously
+              * hidden whenever cloud keys were configured, which also hid it
+              * from device accounts created while the server was unreachable. */}
+            {!!(state.account.pass && state.account.recovery) && <p className="acct-s dim">
               Recovery code:{" "}
               {showCode
                 ? <b className="mono">{state.account.recovery}</b>
@@ -3357,8 +3592,9 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
             </div>
           } />
         <p className="modal-note" style={{ marginBottom: 0 }}>
-          Nothing is stored on a server, so this file is how you move your records to a new phone — and your
-          insurance if this one is lost. Save it to Google Drive or email it to yourself. Worth doing once a month.
+          {!localAccount && cloudOn()
+            ? "Your records already sync to your account, so this file isn't the only copy — it's one you hold yourself, readable without signing in and safe from anything happening to the account. Save it to Google Drive or email it to yourself. Worth doing once a month."
+            : "Nothing is stored on a server, so this file is how you move your records to a new phone — and your insurance if this one is lost. Save it to Google Drive or email it to yourself. Worth doing once a month."}
         </p>
         <input ref={restoreRef} type="file" accept="application/json,.json" hidden onChange={async (ev) => {
           const f = ev.target.files?.[0];
@@ -3420,7 +3656,7 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
         <p className="modal-note">
           This removes <b>{counts.prayers} prayer days, {counts.diary} reflections, {counts.habits} habits,
           {" "}{counts.focus} focus sessions</b> and everything else — from this phone, permanently.
-          {cloudOn()
+          {!localAccount && cloudOn()
             ? `Your account and everything in it are removed from the server straight away. A copy stays on this phone for ${TRASH_DAYS} days, so you can undo it from the sign-in screen — after that it's gone for good.`
             : `It's kept on this phone for ${TRASH_DAYS} days first, so you can undo it from the sign-in screen — after that it's erased for good.`}
         </p>
@@ -3560,8 +3796,9 @@ export default function App() {
             const fresh = await cloudRefresh(sess.refresh_token);
             if (!alive) return;
             await adoptSession(fresh, null, { silent: true });
-          } catch {
-            await clearSession();          // expired — the user signs in again
+          } catch (e) {
+            // only a real rejection means it's expired; being offline doesn't
+            if (!e?.offline) await clearSession();
           }
         });
       }
@@ -3572,26 +3809,52 @@ export default function App() {
 
   // debounced persistence
   const saveRef = useRef(null);
+  const warnedRef = useRef(false);   // warn about a full device once, not every keystroke
+  const lastPushRef = useRef(null);  // what the server was last told, to avoid resending it
+  const stampRef = useRef(null);     // the server timestamp this device last saw
   useEffect(() => {
     if (!ready || !state) return;
     clearTimeout(saveRef.current);
     saveRef.current = setTimeout(() => {
-      store.set(state);
+      store.set(state).then((saved) => {
+        // A failed save is invisible otherwise: the app keeps working from
+        // memory and everything written since is lost on the next reload.
+        if (saved) { warnedRef.current = false; return; }
+        if (warnedRef.current) return;
+        warnedRef.current = true;
+        toast("This device's storage is full — changes are no longer being saved here. Save a backup file from Settings.");
+      });
       if (cloud?.token && state.account) {
         clearTimeout(pushRef.current);
         pushRef.current = setTimeout(async () => {
+          let payload = cloudPayload(state);
+          if (payload === lastPushRef.current) return;
           try {
-            await cloudPush(cloud.token, cloud.userId, state);
+            // Another device may have written since we last looked. Fold its
+            // records in before uploading, or this push would erase them.
+            const stamp = await cloudStamp(cloud.token, cloud.userId);
+            if (stamp && stampRef.current && stamp !== stampRef.current) {
+              const remote = await cloudPull(cloud.token, cloud.userId);
+              if (remote?.data) {
+                // local is applied over remote here: these are the newer edits
+                const merged = mergeStates(remote.data, state);
+                setState((cur) => mergeStates(remote.data, cur));
+                payload = cloudPayload(merged);
+              }
+            }
+            lastPushRef.current = payload;
+            stampRef.current = await cloudPush(cloud.token, cloud.userId, payload);
           } catch {
             // token may have expired mid-session — refresh once, then retry
             try {
               const fresh = await cloudRefresh(cloud.refresh);
               setCloud((c) => ({ ...c, token: fresh.access_token, refresh: fresh.refresh_token || c.refresh }));
               await saveSession({ refresh_token: fresh.refresh_token || cloud.refresh });
-              await cloudPush(fresh.access_token, cloud.userId, state);
-            } catch { /* offline — the local copy is still safe, we retry next change */ }
+              lastPushRef.current = payload;
+              stampRef.current = await cloudPush(fresh.access_token, cloud.userId, payload);
+            } catch { lastPushRef.current = null; /* offline — the local copy is safe, retry next change */ }
           }
-        }, 1500);
+        }, PUSH_DELAY);
       }
       const stamp = `${state.account?.email || ""}:${today()}`;
       if (state.account && snapRef.current !== stamp) {
@@ -3602,8 +3865,34 @@ export default function App() {
     return () => clearTimeout(saveRef.current);
   }, [state, ready]);
 
-  const update = useCallback((fn) => setState((s) => fn(s)), []);
-  const toast = useCallback((msg) => {
+  // The wider push window means changes can still be waiting when the app is
+  // closed or backgrounded — on phones that may be for a long time. Send them
+  // as soon as it goes out of view rather than holding them.
+  const liveRef = useRef({});
+  liveRef.current = { state, cloud, ready };
+  useEffect(() => {
+    const flush = () => {
+      const { state: s, cloud: c, ready: r } = liveRef.current;
+      if (!r || !s?.account || !c?.token) return;
+      const payload = cloudPayload(s);
+      if (payload === lastPushRef.current) return;
+      clearTimeout(pushRef.current);
+      lastPushRef.current = payload;
+      cloudPush(c.token, c.userId, payload)
+        .then((st) => { stampRef.current = st; })
+        .catch(() => { lastPushRef.current = null; });
+      store.set(s);
+    };
+    const onHide = () => { if (document.visibilityState === "hidden") flush(); };
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", flush);
+    };
+  }, []);
+
+  const update = useCallback((fn) => setState((s) => fn(s)), []);  const toast = useCallback((msg) => {
     const id = uid();
     setToasts((t) => [...t, { id, msg }]);
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400);
@@ -3637,7 +3926,10 @@ export default function App() {
   }, [state?.events, toast]);
 
   const signOut = async () => {
-    if (cloudOn()) {
+    // Only safe to clear this device when a live cloud session holds the
+    // records. For a device-held account the local copy is the only copy —
+    // wiping it here would destroy everything the moment they signed out.
+    if (cloud?.token) {
       await clearSession();
       setCloud(null);
       await store.wipe();                 // the cloud copy is the real one now
@@ -3648,7 +3940,7 @@ export default function App() {
     setTab("home");
   };
   const deleteAccount = async (password) => {
-    if (cloudOn()) {
+    if (cloud?.token) {
       // prove it's really them before destroying anything
       const sess = await cloudSignIn(state.account.email, password);
       const token = sess?.access_token;
@@ -3662,6 +3954,9 @@ export default function App() {
       }
       await clearSession();
       setCloud(null);
+    } else if (state.account?.pass && !(await verifyPass(password, state.account.pass))) {
+      // a device account is verified here, since there's no server to ask
+      throw new Error("That password is wrong.");
     }
     await store.trash(state);      // recoverable on this phone for TRASH_DAYS
     await store.wipe();
@@ -3696,14 +3991,20 @@ export default function App() {
         const keepImages = {};
         (local?.diary || []).forEach((e) => { if (e.images?.length) keepImages[e.id] = e.images; });
 
-        const chosen = remote?.data
-          ? { ...base, ...remote.data,
-              diary: (remote.data.diary || []).map((e) => ({ ...e, images: keepImages[e.id] || [] })) }
+        // Union the two copies rather than letting one replace the other:
+        // anything written on this device since its last upload used to be
+        // thrown away here.
+        const merged = remote?.data
+          ? mergeStates(hasLocal ? local : null, remote.data)
           : hasLocal ? { ...base, ...local } : base;
+
+        const chosen = { ...merged,
+          diary: (merged.diary || []).map((e) => ({ ...e, images: keepImages[e.id] || e.images || [] })) };
 
         return { ...chosen, session: true, account: { name, email, created: chosen.account?.created || today() } };
       });
 
+      stampRef.current = remote?.updated_at || null;
       if (!opts.silent) toast(remote?.data ? "Signed in — your records are here." : "Signed in.");
       setJustDeleted(false);
       setTab("home");
@@ -3811,6 +4112,9 @@ export default function App() {
 
   const restoreBackup = (parsed) => {
     const merged = { ...freshState(), ...parsed, session: true };
+    // A backup file comes from outside the app, so its reflection bodies are
+    // cleaned once here rather than trusted everywhere they're later shown.
+    merged.diary = (merged.diary || []).map((e) => ({ ...e, body: sanitizeHtml(e.body) }));
     if (merged.account && !merged.account.recovery) merged.account.recovery = makeCode();
     fired.current.clear();
     setState(merged);
@@ -4160,6 +4464,10 @@ const CSS = `
 .detail-head { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .detail-ico { width: 58px; height: 58px; border-radius: 18px; display: grid; place-items: center; flex: none; }
 .detail-name { font-family: 'Fraunces', serif; font-size: 24px; font-weight: 600; letter-spacing: -.02em; }
+.detail-id { min-width: 0; flex: 1; }
+.rename-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rename-row .detail-name { min-width: 0; overflow-wrap: anywhere; }
+.rename-input { font-family: 'Fraunces', serif; font-size: 20px; font-weight: 600; padding: 6px 10px; min-width: 0; flex: 1; }
 .detail-note { font-size: 13px; color: var(--muted); margin-top: 3px; }
 .detail-head > button:last-child { margin-left: auto; }
 .heat { display: grid; grid-template-columns: repeat(28, 1fr); gap: 4px; }
@@ -4437,7 +4745,12 @@ const CSS = `
 @media (max-width: 620px) { .code-box { font-size: 16px; letter-spacing: .08em; } }
 
 /* rich text editor */
-.rt { border: 1px solid var(--border); border-radius: 13px; overflow: hidden; background: var(--bg); }
+.rt { border: 1px solid var(--border); border-radius: 13px; overflow: hidden; background: var(--bg); transition: border-color .15s; }
+/* The global focus ring sits 2px outside its element, so on the writing area
+ * three of its four sides land outside .rt and get cut off by overflow:hidden
+ * — leaving only a stray line under the toolbar. Ring the whole editor instead. */
+.rt:focus-within { border-color: var(--accent); }
+.rt-body:focus-visible { outline: none; }
 .rt-bar { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; padding: 6px 8px; background: var(--surface2); border-bottom: 1px solid var(--border); }
 .rt-btn { width: 30px; height: 30px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--muted); display: grid; place-items: center; transition: .13s; }
 .rt-btn:hover { background: var(--surface); color: var(--text); }
