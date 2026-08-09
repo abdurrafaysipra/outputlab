@@ -7,9 +7,7 @@ import App from "./App.jsx";
  *
  * Inside Claude, artifacts are handed a `window.storage` object. Nothing
  * like that exists on the open web, so App.jsx would have no way to save
- * anything. Rather than edit the app, we provide the same four methods
- * backed by localStorage — so App.jsx stays byte-for-byte identical to
- * the artifact and can be re-pasted whenever it changes.
+ * anything. We provide the same four methods backed by localStorage.
  *
  * Note the `get` behaviour: the real API throws for a key that was never
  * written, and App.jsx relies on that to detect a first run. localStorage

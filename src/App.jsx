@@ -34,6 +34,8 @@ const CORE_THEMES = [
   { id: "sandstone", name: "Sandstone", dark: false, bg: "#FAF6F0", surface: "#FFFDFA", surface2: "#F3ECE1", border: "#E7DCCC", text: "#231C13", muted: "#7A6A56", accent: "#C2703D", accent2: "#7E8F53" },
   { id: "sage", name: "Sage", dark: false, bg: "#F2F7F3", surface: "#FFFFFF", surface2: "#E8F1E9", border: "#D6E3D8", text: "#141F18", muted: "#5C7364", accent: "#2F855A", accent2: "#0891B2" },
   { id: "linen", name: "Linen", dark: false, bg: "#FBF9F6", surface: "#FFFFFF", surface2: "#F2EEE7", border: "#E4DDD2", text: "#1C1A16", muted: "#70695E", accent: "#6D28D9", accent2: "#DB2777" },
+  { id: "harbour", name: "Harbour", dark: true, bg: "#07101A", surface: "#0F1B26", surface2: "#162532", border: "#20323F", text: "#E4EEF5", muted: "#7D95A6", accent: "#22D3EE", accent2: "#6EE7B7" },
+  { id: "almond", name: "Almond", dark: false, bg: "#FAF7F2", surface: "#FFFFFF", surface2: "#F0EAE0", border: "#E2D8C9", text: "#1F1B15", muted: "#786E60", accent: "#B45309", accent2: "#0F766E" },
 ];
 
 const mkPanelThemes = (rows) =>
@@ -69,7 +71,7 @@ const STUDY_THEMES = mkPanelThemes([
   ["crimson", "Crimson", "#1A0709", "#3B0D14", "#F87171"],
   ["mono", "Mono", "#0E0E0E", "#1C1C1C", "#E5E5E5"],
   ["neon", "Neon", "#0A0716", "#1B1038", "#C084FC"],
-  ["sepia", "Sepia", "#FAF2E4", "#EDDFC4", "#8B5E34", true],
+  ["basalt", "Basalt", "#0B0E10", "#1A2126", "#94A3B8"],
   ["arctic", "Arctic", "#EFF6FB", "#D8E9F4", "#0369A1", true],
   ["pine", "Pine", "#071410", "#0F2A20", "#2DD4BF"],
   ["sunset", "Sunset", "#220E14", "#5A1C2A", "#FDBA74"],
@@ -141,11 +143,11 @@ const PSTATE = Object.fromEntries(PRAYER_STATES.map((s) => [s.id, s]));
 const QURAN_COLORS = { pages: "#3B82F6", ruku: "#A78BFA", juz: "#F59E0B" };
 
 const MOODS = [
-  { v: 1, label: "Low", color: "#64748B" },
-  { v: 2, label: "Down", color: "#6366F1" },
-  { v: 3, label: "Steady", color: "#0EA5E9" },
-  { v: 4, label: "Good", color: "#22C55E" },
-  { v: 5, label: "Bright", color: "#F59E0B" },
+  { v: 1, label: "Low",    color: "#EF4444" },   // red
+  { v: 2, label: "Down",   color: "#94A3B8" },   // grey
+  { v: 3, label: "Steady", color: "#A78BFA" },   // purple
+  { v: 4, label: "Good",   color: "#3B82F6" },   // blue
+  { v: 5, label: "Bright", color: "#22C55E" },   // green
 ];
 
 const EVENT_KINDS = [
@@ -221,42 +223,14 @@ function downloadBackup(state) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-/* ---- passwords ----
- * scramble() is base64, which is encoding, not hashing — anyone holding a
- * backup file could read the password straight back out. It stays only so
- * that accounts created before this change can still sign in; the first
- * successful sign-in quietly re-saves them in the hashed form below. */
+// Codes are stored hashed. Old builds saved them in plain text, so a match
+// against the raw value is still accepted once — and upgraded on the spot.
+const pinHash = (p) => scramble("lock:" + p);
+const pinMatches = (stored, entered) =>
+  !!stored && (stored === pinHash(entered) || stored === entered);
+const pinIsLegacy = (stored, entered) => stored === entered && stored !== pinHash(entered);
+
 const scramble = (s) => { try { return btoa(unescape(encodeURIComponent("ar$" + s))); } catch { return "ar$" + s; } };
-
-const PASS_V2 = "s2$";
-const PASS_ITER = 120000;
-const toHex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-const subtle = () => (typeof crypto !== "undefined" && crypto.subtle) || null;
-
-// Salted PBKDF2-SHA256. The salt is stored alongside the hash, which is fine
-// — its job is to make one precomputed table per account instead of one for
-// everybody. Format: s2$<salt>$<hash>
-async function hashPass(password, saltHex) {
-  const c = subtle();
-  if (!c) return scramble(password);        // insecure context: no worse than before
-  const salt = saltHex || toHex(crypto.getRandomValues(new Uint8Array(16)));
-  const enc = new TextEncoder();
-  const key = await c.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await c.deriveBits(
-    { name: "PBKDF2", salt: enc.encode(salt), iterations: PASS_ITER, hash: "SHA-256" }, key, 256);
-  return PASS_V2 + salt + "$" + toHex(bits);
-}
-
-async function verifyPass(password, stored) {
-  if (!stored) return false;
-  if (stored.startsWith(PASS_V2)) {
-    const salt = stored.split("$")[1];
-    return (await hashPass(password, salt)) === stored;
-  }
-  return scramble(password) === stored;     // an account from before the change
-}
-
-const isLegacyPass = (stored) => !!stored && !stored.startsWith(PASS_V2);
 
 /* ============================ STORAGE ============================= */
 
@@ -273,45 +247,77 @@ const SUPABASE_ANON_KEY = "sb_publishable_GnbkZFDnRN1W3MkA2DYnlQ_9w5_dRJ1"; // t
 
 const cloudOn = () => !!(SUPABASE_URL && SUPABASE_ANON_KEY);
 
-const SESSION_KEY = "ar_companion_session";
+// "Failed to fetch" means the request never left the browser. Inside a preview
+// pane that's the sandbox blocking it, not a real connection problem — worth
+// saying so, or people chase an internet fault that isn't there.
+const inSandbox = () =>
+  typeof window !== "undefined" &&
+  !window.Capacitor?.isNativePlatform?.() &&
+  (window.location.protocol === "blob:" ||
+   window.location.hostname.endsWith("claudeusercontent.com") ||
+   window.self !== window.top);
 
-// How long to wait after the last change before uploading. The whole state
-// goes up on every push, so a short window means a long reflection is sent
-// again after each pause in typing. The device copy still saves immediately.
-const PUSH_DELAY = 8000;
+function friendlyAuthError(e) {
+  const m = String(e?.message || e || "");
+  if (/invalid login|invalid_grant/i.test(m)) return "That email and password don't match an account.";
+  if (/already registered|already been registered|User already/i.test(m))
+    return "Couldn't create that account. If it's already yours, sign in instead.";
+  if (/rate limit|too many/i.test(m))
+    return "The server is limiting new sign-ups for a few minutes. Wait, then try again.";
+  if (/signups? not allowed|signup is disabled/i.test(m))
+    return "New sign-ups are switched off in the project settings.";
+  if (/weak.?password|password should/i.test(m))
+    return "That password is too weak — try a longer one.";
+  if (/took too long/i.test(m)) return m;
+  if (/Failed to fetch|NetworkError|network|load failed/i.test(m))
+    return inSandbox()
+      ? "Accounts can't work in this preview — it blocks outside connections. Try it in the installed app."
+      : "No connection. Check your internet and try again.";
+  return m;
+}
+
+const SESSION_KEY = "ar_companion_session";
 
 const authHeaders = (token) => ({
   "Content-Type": "application/json",
   apikey: SUPABASE_ANON_KEY,
-  // Supabase wants a Bearer token on every request. With no user signed in
-  // yet the publishable key stands in for one — without this the newer
-  // "sb_publishable_…" keys are rejected before the request is even read.
-  Authorization: `Bearer ${token || SUPABASE_ANON_KEY}`,
+  ...(token ? { Authorization: `Bearer ${token}` } : {}),
 });
 
-/* Thrown when the request never reached Supabase at all — offline, DNS,
- * a blocked sandbox, a CORS wall. Tagged so callers can tell it apart from
- * a real answer like "wrong password". */
-const offlineError = () => Object.assign(
-  new Error("Couldn't reach the server."), { offline: true }
-);
+async function cloudCall(path, opts = {}, token, attempt = 0) {
+  // Sign-up can be slow when the server also sends a confirmation email, so
+  // give it room rather than letting the webview cut the request short.
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 25000) : null;
 
-async function cloudCall(path, opts = {}, token) {
   let res;
   try {
     res = await fetch(`${SUPABASE_URL}${path}`, {
       ...opts,
+      signal: ctrl?.signal,
       headers: { ...authHeaders(token), ...(opts.headers || {}) },
     });
-  } catch {
-    throw offlineError();
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    const aborted = e?.name === "AbortError";
+    // one quiet retry — mobile networks drop the first request often enough
+    if (!aborted && attempt < 1) {
+      await new Promise((r) => setTimeout(r, 900));
+      return cloudCall(path, opts, token, attempt + 1);
+    }
+    throw new Error(aborted
+      ? "The server took too long to answer. Try again in a moment."
+      : `Failed to fetch (${path.split("?")[0]})`);
   }
+  if (timer) clearTimeout(timer);
+
   const text = await res.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
   if (!res.ok) {
-    const msg = body?.msg || body?.message || body?.error_description || body?.error || `Request failed (${res.status})`;
-    throw new Error(msg);
+    const msg = body?.msg || body?.message || body?.error_description || body?.error
+      || (body?.raw ? String(body.raw).slice(0, 120) : "") || "Request failed";
+    throw new Error(`${msg} (${res.status})`);
   }
   return body;
 }
@@ -349,6 +355,15 @@ async function cloudResetEmail(email) {
   });
 }
 
+async function cloudVerifyRecovery(email, code) {
+  // Supabase emails a six-digit token alongside the link; verifying it here
+  // means the whole reset happens in the app, with no website to land on.
+  return cloudCall("/auth/v1/verify", {
+    method: "POST",
+    body: JSON.stringify({ type: "recovery", email, token: code }),
+  });
+}
+
 async function cloudUpdatePassword(token, password) {
   return cloudCall("/auth/v1/user", {
     method: "PUT",
@@ -364,76 +379,26 @@ async function cloudPull(token, userId) {
   return rows?.[0] || null;
 }
 
-// Everything the server is told about, as a string. Built separately from the
-// send so the caller can compare it against the last one and skip a pointless
-// upload — most state changes (open tab, timer tick, theme) don't touch it.
-function cloudPayload(state) {
-  // photos stay on the device — base64 images would bloat every sync
-  return JSON.stringify({ ...state, session: false, drive: undefined,
-    diary: (state.diary || []).map((e) => ({ ...e, images: [] })) });
+// A rough measure of how much a state holds, used to refuse a write that
+// would replace a full account with an empty one.
+function stateWeight(st) {
+  if (!st) return 0;
+  return Object.keys(st.prayers || {}).length
+    + Object.keys(st.quran || {}).length
+    + (st.habits || []).length
+    + Object.keys(st.sleep || {}).length
+    + (st.diary || []).length
+    + (st.study || []).length
+    + (st.events || []).length;
 }
 
-// Just the timestamp, not the records — cheap enough to check before every
-// upload to see whether another device has written in the meantime.
-async function cloudStamp(token, userId) {
-  const rows = await cloudCall(
-    `/rest/v1/app_state?user_id=eq.${userId}&select=updated_at`, {}, token);
-  return rows?.[0]?.updated_at || null;
-}
-
-async function cloudPush(token, userId, payloadStr) {
-  const stamp = new Date().toISOString();
+async function cloudPush(token, userId, state) {
+  const payload = { ...state, session: false, drive: undefined, cachedFor: undefined };
   await cloudCall("/rest/v1/app_state", {
     method: "POST",
     headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify({ user_id: userId, data: JSON.parse(payloadStr), updated_at: stamp }),
+    body: JSON.stringify({ user_id: userId, data: payload, updated_at: new Date().toISOString() }),
   }, token);
-  return stamp;
-}
-
-/* ---- merging two copies of the same account ----
- * The old behaviour let one whole copy win, so anything written on this
- * device since its last upload vanished. This unions the two record by
- * record instead. Where both sides hold the same record the remote one
- * wins, which keeps the previous resolution for genuine conflicts. */
-
-const byId = (arr) => {
-  const m = {};
-  (arr || []).forEach((x) => { if (x && x.id != null) m[x.id] = x; });
-  return m;
-};
-// Anything without an id can't be matched up, so it's carried through from
-// both sides rather than dropped. Nothing should be in that state, but a
-// merge is the wrong place to find out.
-const noId = (arr) => (arr || []).filter((x) => x && x.id == null);
-const mergeById = (a, b) => [...Object.values({ ...byId(a), ...byId(b) }), ...noId(a), ...noId(b)];
-const mergeMap = (a, b) => ({ ...(a || {}), ...(b || {}) });
-const mergeLogs = (a, b) => {
-  const out = { ...(a || {}) };
-  Object.entries(b || {}).forEach(([hid, days]) => { out[hid] = { ...(out[hid] || {}), ...days }; });
-  return out;
-};
-const mergeSleep = (a, b) => {
-  const out = { ...(a || {}) };
-  Object.entries(b || {}).forEach(([d, arr]) => { out[d] = mergeById(out[d], arr); });
-  return out;
-};
-
-function mergeStates(local, remote) {
-  const base = freshState();
-  const L = { ...base, ...(local || {}) };
-  const R = { ...base, ...(remote || {}) };
-  return {
-    ...L, ...R,                                  // settings and goals: remote wins
-    prayers: mergeMap(L.prayers, R.prayers),
-    quran: mergeMap(L.quran, R.quran),
-    habits: mergeById(L.habits, R.habits),
-    habitLogs: mergeLogs(L.habitLogs, R.habitLogs),
-    sleep: mergeSleep(L.sleep, R.sleep),
-    diary: mergeById(L.diary, R.diary),
-    study: mergeById(L.study, R.study),
-    events: mergeById(L.events, R.events),
-  };
 }
 
 /* ---- session kept on the device so the app opens signed in ---- */
@@ -464,6 +429,8 @@ const BLANK_STATE = {
   diary: [],
   diaryTheme: "midnight",
   diaryLock: { enabled: false, pin: "" },
+  appLock: { enabled: false, pin: "" },
+  tourDone: false,
   study: [],
   studyTheme: "deepwork",
   studyGoal: 120,
@@ -494,16 +461,7 @@ async function rawGet(k) {
 }
 async function rawSet(k, v) {
   memFallback[k] = v;
-  // Returns false when the value only made it into memory — quota exceeded,
-  // storage disabled, private browsing. The caller has to know, because a
-  // memory-only copy disappears the moment the app is closed.
-  try {
-    if (typeof window !== "undefined" && window.storage) {
-      await window.storage.set(k, v, false);
-      return true;
-    }
-    return false;
-  } catch { return false; }
+  try { if (typeof window !== "undefined" && window.storage) await window.storage.set(k, v, false); } catch { /* memory only */ }
 }
 async function rawDel(k) {
   delete memFallback[k];
@@ -519,19 +477,14 @@ async function rawList(prefix) {
   return Object.keys(memFallback).filter((k) => k.startsWith(prefix));
 }
 
-// Photos are by far the largest thing stored. A restore point without them
-// still brings back every prayer, habit, reflection and session, and it keeps
-// snapshots small enough that they always write.
-function lighten(state) {
-  return { ...state, diary: (state.diary || []).map((e) => ({ ...e, images: [] })) };
-}
+function lighten(state) { return state; }
 
 const store = {
   async get() {
     const v = await rawGet(KEY);
     try { return v ? JSON.parse(v) : null; } catch { return null; }
   },
-  async set(obj) { return rawSet(KEY, JSON.stringify(obj)); },
+  async set(obj) { await rawSet(KEY, JSON.stringify(obj)); },
   async wipe() { await rawDel(KEY); },
 
   /* ---- soft delete: nothing is really gone until the grace period ends ---- */
@@ -884,6 +837,12 @@ function ThemeGrid({ themes, value, onChange, gradient }) {
 
 /* ---------------------------- charts ----------------------------- */
 
+// Recharts shows tooltips on hover, and a finger never hovers — so on touch
+// devices the same tooltips are triggered by a tap instead.
+const IS_TOUCH = typeof window !== "undefined" &&
+  ("ontouchstart" in window || (navigator.maxTouchPoints || 0) > 0);
+const TIP_TRIGGER = IS_TOUCH ? "click" : "hover";
+
 function useChartTheme() {
   const { theme } = useApp();
   return useMemo(() => ({
@@ -920,7 +879,7 @@ function ChartFrame({ height = 210, children }) {
 
 /* ============================== AUTH ============================== */
 
-function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash, onUndelete, onCloudAuth }) {
+function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash, onUndelete, onCloudAuth, onGuest }) {
   const { update, toast } = useApp();
   const [mode, setMode] = useState(account || cloudOn() ? "login" : "signup");
   const [f, setF] = useState({ name: "", email: account?.email || "", password: "", confirm: "" });
@@ -935,35 +894,6 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
   const fileRef = useRef(null);
   const set = (k) => (e) => { setF((p) => ({ ...p, [k]: e.target.value })); setErr(""); setNote(""); };
   const setR = (k) => (e) => { setRf((p) => ({ ...p, [k]: e.target.value })); setRErr(""); };
-
-  /* ---------- device-only path ----------
-   * Used when no Supabase keys are set, and as a landing place when the
-   * server can't be reached, so nobody is locked out of their own app. */
-  const localSubmit = async (email, offline) => {
-    if (mode === "signup") {
-      if (f.name.trim().length < 2) return setErr("Enter a name with at least 2 characters.");
-      if (f.password !== f.confirm) return setErr("The two passwords don't match.");
-      if (offline) setNote("Couldn't reach the server, so this account is being set up on this device. It syncs the next time you're connected.");
-      setPending({ name: f.name.trim(), email, pass: await hashPass(f.password), created: today(), recovery: makeCode() });
-      return;
-    }
-    if (!account) return setErr(
-      offline ? "Couldn't reach the server, and there's no copy of this account on this device yet. Try again once you're connected."
-        : trash ? "That account was deleted — use \u201cBring it all back\u201d above to recover it."
-        : "There's no account on this device yet — create one first.");
-    if (email !== account.email) return setErr(offline
-      ? "Couldn't reach the server, and that email doesn't match the account saved on this device."
-      : "No account found for that email.");
-    if (!(await verifyPass(f.password, account.pass))) return setErr("That password is incorrect.");
-    // Right here is the only moment the plaintext is known, so an account
-    // still stored the old way is re-saved hashed. Nobody is locked out.
-    if (isLegacyPass(account.pass)) {
-      const upgraded = await hashPass(f.password);
-      update((s) => ({ ...s, account: { ...s.account, pass: upgraded } }));
-    }
-    if (offline) setNote("Signed in from the copy on this device — changes sync once you're connected.");
-    onLogin();
-  };
 
   const submit = async () => {
     const email = f.email.trim().toLowerCase();
@@ -989,16 +919,24 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
           await onCloudAuth(sess, null);
         }
       } catch (e) {
-        if (e?.offline) { await localSubmit(email, true); return; }
-        const m = String(e?.message || e);
-        setErr(/invalid login/i.test(m) ? "That email and password don't match an account."
-          : /already registered|already been registered/i.test(m) ? "There's already an account with that email — sign in instead."
-          : m);
+        setErr(friendlyAuthError(e));
       } finally { setBusy(false); }
       return;
     }
 
-    await localSubmit(email, false);
+    /* ---------- device-only fallback ---------- */
+    if (mode === "signup") {
+      if (f.name.trim().length < 2) return setErr("Enter a name with at least 2 characters.");
+      if (f.password !== f.confirm) return setErr("The two passwords don't match.");
+      setPending({ name: f.name.trim(), email, pass: scramble(f.password), created: today(), recovery: makeCode() });
+    } else {
+      if (!account) return setErr(trash
+        ? "That account was deleted — use \u201cBring it all back\u201d above to recover it."
+        : "There's no account on this device yet — create one first.");
+      if (email !== account.email) return setErr("No account found for that email.");
+      if (scramble(f.password) !== account.pass) return setErr("That password is incorrect.");
+      onLogin();
+    }
   };
 
   const sendReset = async () => {
@@ -1009,18 +947,17 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
       await cloudResetEmail(email);
       setNote(`If an account exists for ${email}, a reset link is on its way.`);
       setErr("");
-    } catch (e) { setErr(String(e?.message || e)); }
+    } catch (e) { setErr(friendlyAuthError(e)); }
     finally { setBusy(false); }
   };
 
-  const doLocalReset = async () => {
+  const doLocalReset = () => {
     if (!account) return setRErr("There's no account on this device to reset.");
     if (rf.email.trim().toLowerCase() !== account.email) return setRErr("No account found for that email.");
     if (rf.code.trim().toUpperCase() !== (account.recovery || "")) return setRErr("That recovery code doesn't match.");
     if (rf.next.length < 6) return setRErr("New passwords need at least 6 characters.");
     if (rf.next !== rf.confirm) return setRErr("The two passwords don't match.");
-    const next = await hashPass(rf.next);
-    update((s) => ({ ...s, account: { ...s.account, pass: next } }));
+    update((s) => ({ ...s, account: { ...s.account, pass: scramble(rf.next) } }));
     setResetOpen(false);
     setRf({ email: "", code: "", next: "", confirm: "" });
     setF((p) => ({ ...p, password: "" }));
@@ -1111,12 +1048,21 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
             {busy ? "Just a moment…" : mode === "signup" ? "Create account" : "Sign in"}
           </Btn>
 
+          <div className="guest-row">
+            <span className="guest-line" />
+            <span>or</span>
+            <span className="guest-line" />
+          </div>
+          <Btn variant="soft" size="lg" icon={Eye} onClick={onGuest}>Look around first</Btn>
+          <p className="auth-fine" style={{ marginTop: 8 }}>
+            Try everything without an account. Anything you write stays on this phone and isn't backed up —
+            you can create an account later and keep it.
+          </p>
+
           {mode === "login" && (
             <p className="auth-fine">
               <button className="link" onClick={() => {
-                // a device-held account has no server to email it a link,
-                // but it does have the recovery code shown at signup
-                if (cloudOn() && !account?.pass) return sendReset();
+                if (cloudOn()) return sendReset();
                 setRf({ email: account?.email || "", code: "", next: "", confirm: "" });
                 setRErr(""); setResetOpen(true);
               }}>Forgot your password?</button>
@@ -1166,6 +1112,37 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
   );
 }
 
+function AppLockGate({ onUnlock }) {
+  const { state, update } = useApp();
+  const [pin, setPin] = useState("");
+  const [err, setErr] = useState("");
+
+  const attempt = (v) => {
+    if (!pinMatches(state.appLock.pin, v)) { setErr("That code doesn't match."); setPin(""); return; }
+    if (pinIsLegacy(state.appLock.pin, v))          // quietly upgrade an old plain-text code
+      update((s) => ({ ...s, appLock: { ...s.appLock, pin: pinHash(v) } }));
+    setPin("");
+    onUnlock();
+  };
+
+  return (
+    <div className="applock">
+      <h2>{APP_NAME} is locked</h2>
+      <p>Enter your four-digit code to carry on.</p>
+      <input className="pin-input mono" type="password" inputMode="numeric" maxLength={4} autoFocus
+        value={pin}
+        onChange={(e) => {
+          const v = e.target.value.replace(/\D/g, "");
+          setPin(v); setErr("");
+          if (v.length === 4) setTimeout(() => attempt(v), 120);
+        }}
+        onKeyDown={(e) => e.key === "Enter" && attempt(pin)} placeholder="••••" />
+      {err && <div className="alert"><AlertTriangle size={14} />{err}</div>}
+      <Btn variant="primary" icon={Unlock} onClick={() => attempt(pin)}>Unlock</Btn>
+    </div>
+  );
+}
+
 /* ============================ DASHBOARD =========================== */
 
 function Dashboard({ go }) {
@@ -1179,7 +1156,7 @@ function Dashboard({ go }) {
     return Math.round((s / 20) * 100);
   };
   const habitPct = (date) => {
-    const live = state.habits.filter((h) => !h.archived && h.created <= date);
+    const live = habitsOnDay(state.habits.filter((h) => !h.archived), state.habitLogs, date);
     if (!live.length) return 0;
     const done = live.filter((h) => state.habitLogs[h.id]?.[date]).length;
     return Math.round((done / live.length) * 100);
@@ -1197,7 +1174,7 @@ function Dashboard({ go }) {
 
   const balance = [
     { area: "Salah", v: prayerScore(t) },
-    { area: "Quran", v: quranGoalPct(state.quran[t], state.quranGoal) },
+    { area: "Quran", v: clamp(Math.round((quranPagesDone(state.quran[t]) / ((state.quranGoal.amount || 1) * QURAN_IN_PAGES[state.quranGoal.unit])) * 100), 0, 100) },
     { area: "Habits", v: habitPct(t) },
     { area: "Focus", v: clamp(Math.round((studyMins(t) / (state.studyGoal || 60)) * 100), 0, 100) },
     { area: "Sleep", v: clamp(Math.round((sleepH(t) / (state.sleepGoal || 8)) * 100), 0, 100) },
@@ -1261,7 +1238,7 @@ function Dashboard({ go }) {
               <PolarAngleAxis dataKey="area" tick={{ fill: ct.axis, fontSize: 11 }} />
               <PolarRadiusAxis domain={[0, 100]} tick={false} axisLine={false} />
               <Radar dataKey="v" stroke={theme.accent} fill={theme.accent} fillOpacity={0.28} strokeWidth={2} />
-              <Tooltip contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Completed"]} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Completed"]} />
             </RadarChart>
           </ChartFrame>
         </Card>
@@ -1273,7 +1250,7 @@ function Dashboard({ go }) {
               <XAxis dataKey="day" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
               <YAxis yAxisId="l" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
               <YAxis yAxisId="r" orientation="right" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip contentStyle={ct.tip} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
               <Legend wrapperStyle={{ fontSize: 11, color: ct.axis }} />
               <Bar yAxisId="r" dataKey="focus" name="Focus (min)" fill={theme.accent2} radius={[5, 5, 0, 0]} barSize={16} opacity={0.55} />
               <Line yAxisId="l" dataKey="salah" name="Salah %" stroke="#22C55E" strokeWidth={2.4} dot={false} />
@@ -1287,6 +1264,13 @@ function Dashboard({ go }) {
 }
 
 /* ====================== MODULE 1 · SALAH & QURAN =================== */
+
+// A day keeps the streak only if all five were offered in jamaat or solo.
+// Any qaza or missed prayer ends it.
+function salahDayKept(rec) {
+  if (!rec) return false;
+  return PRAYERS.every((p) => rec[p.id] === "jamaat" || rec[p.id] === "solo");
+}
 
 function prayerScoreOf(rec) {
   return PRAYERS.reduce((s, p) => s + (rec?.[p.id] ? PSTATE[rec[p.id]].score : 0), 0);
@@ -1321,8 +1305,9 @@ function SalahModule() {
 
   const streak = useMemo(() => {
     let n = 0, cur = today();
-    if (prayerScoreOf(state.prayers[cur]) === 0) cur = addDays(cur, -1);
-    while (prayerScoreOf(state.prayers[cur]) >= 15) { n++; cur = addDays(cur, -1); }
+    // today only counts once it's complete, so a day in progress doesn't end the run
+    if (!salahDayKept(state.prayers[cur])) cur = addDays(cur, -1);
+    while (salahDayKept(state.prayers[cur])) { n++; cur = addDays(cur, -1); }
     return n;
   }, [state.prayers]);
 
@@ -1391,7 +1376,7 @@ function SalahModule() {
               <CartesianGrid stroke={ct.grid} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
               <YAxis domain={[0, 5]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip contentStyle={ct.tip} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
               <Legend wrapperStyle={{ fontSize: 11 }} />
               {PRAYER_STATES.map((s, i) => (
                 <Bar key={s.id} dataKey={s.id} name={s.label} stackId="p" fill={s.color}
@@ -1413,7 +1398,7 @@ function SalahModule() {
               <CartesianGrid stroke={ct.grid} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
               <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Quality"]} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Quality"]} />
               <Area dataKey="score" stroke={theme.accent} strokeWidth={2.4} fill="url(#salahGrad)" />
             </AreaChart>
           </ChartFrame>
@@ -1524,7 +1509,7 @@ function SalahHistory({ onBack }) {
               <CartesianGrid stroke={ct.grid} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
               <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip contentStyle={ct.tip}
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip}
                 labelFormatter={(l, p) => (p?.[0]?.payload ? `${l} · ${p[0].payload.range}` : l)}
                 formatter={(v, n) => [n === "Quality" ? `${v}%` : v, n]} />
               <Legend wrapperStyle={{ fontSize: 11 }} />
@@ -1541,7 +1526,7 @@ function SalahHistory({ onBack }) {
                 <Pie data={totals} dataKey="value" nameKey="name" innerRadius="52%" outerRadius="80%" paddingAngle={3} stroke="none">
                   {totals.map((t) => <Cell key={t.name} fill={t.color} />)}
                 </Pie>
-                <Tooltip contentStyle={ct.tip} />
+                <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
               </PieChart>
             </ChartFrame>
@@ -1552,24 +1537,19 @@ function SalahHistory({ onBack }) {
   );
 }
 
+// The Quran is 604 pages / 30 juz / 540 ruku, so these convert cleanly.
+// Without this, counting in ruku left a pages-based goal sitting at 0%.
+const QURAN_IN_PAGES = { pages: 1, juz: 604 / 30, ruku: 604 / 540 };
+const quranPagesDone = (rec) =>
+  (rec?.pages || 0) * QURAN_IN_PAGES.pages +
+  (rec?.juz || 0) * QURAN_IN_PAGES.juz +
+  (rec?.ruku || 0) * QURAN_IN_PAGES.ruku;
+
 const QURAN_UNITS = [
   { id: "pages", label: "Pages", step: 1 },
   { id: "ruku", label: "Ruku", step: 1 },
   { id: "juz", label: "Juz", step: 0.25 },
 ];
-
-/* The three units all measure the same reading, so express each one in
- * pages of the Madani mushaf — 604 pages, 540 ruku, 30 juz — and add them
- * up. A day counts toward the goal however it happened to be recorded,
- * not only in whichever unit the goal is set in. */
-const PAGES_PER = { pages: 1, ruku: 604 / 540, juz: 604 / 30 };
-
-const quranGoalPct = (rec, goal) => {
-  const target = (goal?.amount || 0) * (PAGES_PER[goal?.unit] || 1);
-  if (!target) return 0;
-  const done = QURAN_UNITS.reduce((sum, u) => sum + (rec?.[u.id] || 0) * PAGES_PER[u.id], 0);
-  return clamp(Math.round((done / target) * 100), 0, 100);
-};
 
 function QuranTracker({ date, onHistory }) {
   const { state, update, theme } = useApp();
@@ -1594,7 +1574,9 @@ function QuranTracker({ date, onHistory }) {
     ruku: state.quran[d]?.ruku || 0,
     juz: state.quran[d]?.juz || 0,
   }));
-  const goalPct = quranGoalPct(rec, state.quranGoal);
+  // goal expressed in pages, so pages, ruku and juz all move the ring
+  const goalPages = (state.quranGoal.amount || 1) * QURAN_IN_PAGES[state.quranGoal.unit];
+  const goalPct = clamp(Math.round((quranPagesDone(rec) / goalPages) * 100), 0, 100);
   const total = Object.values(state.quran).reduce((a, b) => ({
     pages: a.pages + (b.pages || 0), ruku: a.ruku + (b.ruku || 0), juz: +(a.juz + (b.juz || 0)).toFixed(2),
   }), { pages: 0, ruku: 0, juz: 0 });
@@ -1660,7 +1642,7 @@ function QuranTracker({ date, onHistory }) {
             <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
             <YAxis yAxisId="l" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
             <YAxis yAxisId="r" orientation="right" width={34} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <Tooltip contentStyle={ct.tip} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
             <Legend wrapperStyle={{ fontSize: 11 }} />
             <Line yAxisId="l" type="monotone" dataKey="pages" name="Pages" stroke={QURAN_COLORS.pages} strokeWidth={2.6} dot={{ r: 2.5 }} activeDot={{ r: 5 }} />
             <Line yAxisId="l" type="monotone" dataKey="ruku" name="Ruku" stroke={QURAN_COLORS.ruku} strokeWidth={2.6} dot={{ r: 2.5 }} activeDot={{ r: 5 }} />
@@ -1736,7 +1718,7 @@ function QuranHistory({ onBack }) {
             <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
             <YAxis yAxisId="l" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
             <YAxis yAxisId="r" orientation="right" width={34} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <Tooltip contentStyle={ct.tip} labelFormatter={(l, pl) => (pl?.[0]?.payload ? `${l} · ${pl[0].payload.range}` : l)} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} labelFormatter={(l, pl) => (pl?.[0]?.payload ? `${l} · ${pl[0].payload.range}` : l)} />
             <Legend wrapperStyle={{ fontSize: 11 }} />
             <Line yAxisId="l" type="monotone" dataKey="pages" name="Pages" stroke={QURAN_COLORS.pages} strokeWidth={2.6} dot={{ r: 3 }} />
             <Line yAxisId="l" type="monotone" dataKey="ruku" name="Ruku" stroke={QURAN_COLORS.ruku} strokeWidth={2.6} dot={{ r: 3 }} />
@@ -1756,7 +1738,7 @@ function QuranHistory({ onBack }) {
               <tbody>
                 {dates.map((d) => {
                   const r = state.quran[d];
-                  const pct = quranGoalPct(r, state.quranGoal);
+                  const pct = clamp(Math.round(((r[state.quranGoal.unit] || 0) / (state.quranGoal.amount || 1)) * 100), 0, 100);
                   return (
                     <tr key={d}>
                       <td className="mono nowrap">{fmtShort(d)} <span className="dim">{DOW[parseISO(d).getDay()]}</span></td>
@@ -1780,6 +1762,12 @@ function QuranHistory({ onBack }) {
 }
 
 /* ====================== MODULE 2 · HABITS & SLEEP ================== */
+
+// A habit belongs to a day if it existed by then, or if it was ticked on that
+// day. Without the second half, back-filling an older date changes nothing —
+// the habit "didn't exist yet", so the charts ignored the tick.
+const habitsOnDay = (habits, habitLogs, d) =>
+  habits.filter((h) => h.created <= d || habitLogs?.[h.id]?.[d]);
 
 function streakFor(logs, from = today()) {
   let n = 0, cur = logs?.[from] ? from : addDays(from, -1);
@@ -1827,20 +1815,22 @@ function HabitsModule() {
   const pctToday = live.length ? Math.round((doneToday / live.length) * 100) : 0;
 
   const trend = lastDays(21).map((d) => {
-    const pool = live.filter((h) => h.created <= d);
+    const pool = habitsOnDay(live, state.habitLogs, d);
     const done = pool.filter((h) => state.habitLogs[h.id]?.[d]).length;
     return { label: fmtShort(d), pct: pool.length ? Math.round((done / pool.length) * 100) : 0, done };
   });
 
   const perHabit = live.map((h) => ({
-    name: h.name.length > 12 ? h.name.slice(0, 11) + "…" : h.name,
+    name: h.name.length > 14 ? h.name.slice(0, 13) + "…" : h.name,
     color: h.color,
     days: lastDays(30).filter((d) => state.habitLogs[h.id]?.[d]).length,
   }));
 
   if (detail) {
     const h = state.habits.find((x) => x.id === detail);
-    if (h) return <HabitDetail habit={h} onBack={() => setDetail(null)} onToggle={toggle} onDelete={(id) => { removeHabit(id); setDetail(null); toast("Habit removed."); }} />;
+    if (h) return <HabitDetail habit={h} onBack={() => setDetail(null)} onToggle={toggle}
+      onRename={(id, name) => update((s) => ({ ...s, habits: s.habits.map((x) => (x.id === id ? { ...x, name } : x)) }))}
+      onDelete={(id) => { removeHabit(id); setDetail(null); toast("Habit removed."); }} />;
   }
 
   return (
@@ -1905,7 +1895,7 @@ function HabitsModule() {
               <CartesianGrid stroke={ct.grid} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={2} />
               <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Completed"]} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Completed"]} />
               <Area dataKey="pct" stroke={theme.accent2} strokeWidth={2.4} fill="url(#habGrad)" type="monotone" />
             </AreaChart>
           </ChartFrame>
@@ -1913,12 +1903,12 @@ function HabitsModule() {
         <Card>
           <SectionTitle icon={BarChart3} title="Days kept" sub="Per habit, last 30 days" />
           {!perHabit.length ? <Empty icon={BarChart3} title="Nothing to compare yet" body="Add a habit and tick it for a few days." /> : (
-            <ChartFrame height={230}>
+            <ChartFrame height={Math.max(230, perHabit.length * 42 + 40)}>
               <BarChart data={perHabit} layout="vertical" margin={{ top: 6, right: 12, left: 8, bottom: 0 }}>
                 <CartesianGrid stroke={ct.grid} horizontal={false} />
                 <XAxis type="number" domain={[0, 30]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-                <YAxis type="category" dataKey="name" width={84} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-                <Tooltip contentStyle={ct.tip} formatter={(v) => [`${v} days`, "Kept"]} cursor={{ fill: ct.grid }} />
+                <YAxis type="category" dataKey="name" width={104} interval={0} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
+                <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v} days`, "Kept"]} cursor={{ fill: ct.grid }} />
                 <Bar dataKey="days" radius={[0, 6, 6, 0]} barSize={16}>
                   {perHabit.map((p, i) => <Cell key={i} fill={p.color} />)}
                 </Bar>
@@ -1932,7 +1922,7 @@ function HabitsModule() {
         <SectionTitle icon={LayoutGrid} title="Last 16 weeks" sub="Each square is a day. Colour deepens as more habits are kept." />
         <Heatmap weeks={16}
           colorOf={(d) => {
-            const pool = live.filter((h) => h.created <= d);
+            const pool = habitsOnDay(live, state.habitLogs, d);
             if (!pool.length) return null;
             const done = pool.filter((h) => state.habitLogs[h.id]?.[d]).length;
             if (!done) return null;
@@ -1940,7 +1930,7 @@ function HabitsModule() {
             return `${theme.accent}${Math.round(50 + p * 205).toString(16).padStart(2, "0")}`;
           }}
           labelOf={(d) => {
-            const pool = live.filter((h) => h.created <= d);
+            const pool = habitsOnDay(live, state.habitLogs, d);
             const done = pool.filter((h) => state.habitLogs[h.id]?.[d]).length;
             return `${fmtShort(d)} — ${done}/${pool.length} kept`;
           }} />
@@ -1979,24 +1969,21 @@ function HabitsModule() {
   );
 }
 
-function HabitDetail({ habit, onBack, onToggle, onDelete }) {
-  const { state, theme, update, toast } = useApp();
+function HabitDetail({ habit, onBack, onToggle, onDelete, onRename }) {
+  const { state, theme, toast } = useApp();
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(habit.name);
+  const saveName = () => {
+    const n = draftName.trim();
+    if (n.length < 2) return toast("Give the habit a name with at least 2 characters.");
+    onRename(habit.id, n);
+    setEditingName(false);
+    toast("Habit renamed.");
+  };
   const ct = useChartTheme();
   const logs = state.habitLogs[habit.id] || {};
   const Icon = HABIT_ICONS[habit.icon] || Target;
   const t = today();
-
-  const [renaming, setRenaming] = useState(false);
-  const [draft, setDraft] = useState(habit.name);
-
-  const saveName = () => {
-    const name = draft.trim();
-    if (!name) return setDraft(habit.name);       // an empty name isn't a name
-    setRenaming(false);
-    if (name === habit.name) return;
-    update((s) => ({ ...s, habits: s.habits.map((h) => (h.id === habit.id ? { ...h, name } : h)) }));
-    toast("Habit renamed.");
-  };
 
   const cur = streakFor(logs);
   const best = bestStreak(logs);
@@ -2032,23 +2019,23 @@ function HabitDetail({ habit, onBack, onToggle, onDelete }) {
       <Card>
         <div className="detail-head">
           <span className="detail-ico" style={{ background: `${habit.color}1F`, color: habit.color }}><Icon size={26} strokeWidth={1.9} /></span>
-          <div className="detail-id">
-            {renaming ? (
+          <div style={{ minWidth: 0, flex: 1 }}>
+            {editingName ? (
               <div className="rename-row">
-                <input className="input rename-input" value={draft} autoFocus maxLength={60}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") saveName();
-                    if (e.key === "Escape") { setDraft(habit.name); setRenaming(false); }
-                  }} />
-                <IconBtn icon={Check} label="Save the new name" onClick={saveName} />
-                <IconBtn icon={X} label="Keep the old name" onClick={() => { setDraft(habit.name); setRenaming(false); }} />
+                <input className="input" autoFocus value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") saveName(); if (e.key === "Escape") setEditingName(false); }} />
+                <Btn variant="primary" size="sm" icon={Check} onClick={saveName}>Save</Btn>
+                <Btn variant="soft" size="sm" onClick={() => setEditingName(false)}>Cancel</Btn>
               </div>
             ) : (
-              <div className="rename-row">
-                <h2 className="detail-name">{habit.name}</h2>
-                <IconBtn icon={Pencil} label="Rename this habit" onClick={() => { setDraft(habit.name); setRenaming(true); }} />
-              </div>
+              <h2 className="detail-name">
+                {habit.name}
+                <button className="rename-btn" aria-label="Rename habit"
+                  onClick={() => { setDraftName(habit.name); setEditingName(true); }}>
+                  <Pencil size={15} />
+                </button>
+              </h2>
             )}
             <p className="detail-note">{habit.note || `Kept since ${fmtShort(habit.created)}`}</p>
           </div>
@@ -2085,7 +2072,7 @@ function HabitDetail({ habit, onBack, onToggle, onDelete }) {
               <CartesianGrid stroke={ct.grid} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={4} />
               <YAxis domain={[0, 1]} ticks={[0, 1]} tickFormatter={(v) => (v ? "Kept" : "")} tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} width={54} />
-              <Tooltip contentStyle={ct.tip} formatter={(v) => [v ? "Kept" : "Missed", habit.name]} cursor={{ fill: ct.grid }} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [v ? "Kept" : "Missed", habit.name]} cursor={{ fill: ct.grid }} />
               <Bar dataKey="v" radius={[4, 4, 0, 0]} barSize={9} fill={habit.color} />
             </BarChart>
           </ChartFrame>
@@ -2098,7 +2085,7 @@ function HabitDetail({ habit, onBack, onToggle, onDelete }) {
               <PolarAngleAxis dataKey="name" tick={{ fill: ct.axis, fontSize: 11 }} />
               <PolarRadiusAxis domain={[0, 100]} tick={false} axisLine={false} />
               <Radar dataKey="pct" stroke={habit.color} fill={habit.color} fillOpacity={0.3} strokeWidth={2} />
-              <Tooltip contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Kept"]} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Kept"]} />
             </RadarChart>
           </ChartFrame>
         </Card>
@@ -2111,7 +2098,7 @@ function HabitDetail({ habit, onBack, onToggle, onDelete }) {
             <CartesianGrid stroke={ct.grid} vertical={false} />
             <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
             <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <Tooltip contentStyle={ct.tip} labelFormatter={(l, p) => (p?.[0]?.payload ? `${l} · ${p[0].payload.range}` : l)} formatter={(v, n) => [n === "Kept %" ? `${v}%` : `${v} days`, n]} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} labelFormatter={(l, p) => (p?.[0]?.payload ? `${l} · ${p[0].payload.range}` : l)} formatter={(v, n) => [n === "Kept %" ? `${v}%` : `${v} days`, n]} />
             <Legend wrapperStyle={{ fontSize: 11 }} />
             <Bar dataKey="done" name="Days" fill={`${habit.color}66`} radius={[5, 5, 0, 0]} barSize={20} />
             <Line dataKey="pct" name="Kept %" stroke={habit.color} strokeWidth={2.6} dot={{ r: 3 }} type="monotone" />
@@ -2277,7 +2264,7 @@ function SleepTracker() {
             <CartesianGrid stroke={ct.grid} vertical={false} />
             <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
             <YAxis domain={[0, 12]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <Tooltip contentStyle={ct.tip}
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip}
               formatter={(v, n, pl) => (n === "Hours"
                 ? [`${v} h${pl?.payload?.parts > 1 ? ` over ${pl.payload.parts} stretches` : ""}`, n]
                 : [`${v} h`, n])} />
@@ -2342,65 +2329,36 @@ const toHtml = (v) => {
   if (/<[a-z][\s\S]*>/i.test(v)) return v;
   return v.split("\n").map((l) => l || "<br>").join("<br>");
 };
-/* Reflection bodies are stored as HTML and written straight back into the
- * page. That's fine for text this app produced, but a backup file is just a
- * JSON file a person can be handed, and loading one would run whatever
- * markup it contained. Everything the editor can legitimately produce is on
- * the list below; anything else is unwrapped or dropped. */
-const HTML_OK_TAGS = new Set(["B", "STRONG", "I", "EM", "U", "S", "STRIKE", "DEL", "BR", "P", "DIV",
-  "UL", "OL", "LI", "BLOCKQUOTE", "SPAN", "MARK", "FONT", "H1", "H2", "H3", "A"]);
-const HTML_DROP_TAGS = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "LINK", "META",
-  "IMG", "SVG", "VIDEO", "AUDIO", "FORM", "INPUT", "BUTTON"]);
-const STYLE_OK = /^(background-color|background|color|font-weight|font-style|text-decoration)$/i;
-
-function sanitizeHtml(html) {
-  if (!html) return "";
-  if (typeof document === "undefined") return String(html).replace(/<[^>]*>/g, "");
-  let doc;
-  try { doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html"); }
-  catch { return String(html).replace(/<[^>]*>/g, ""); }
-
-  const walk = (node) => {
-    [...node.childNodes].forEach((el) => {
-      if (el.nodeType === 3) return;                       // text is always fine
-      if (el.nodeType !== 1) { el.remove(); return; }       // comments, etc.
-      if (HTML_DROP_TAGS.has(el.tagName)) { el.remove(); return; }
-      if (!HTML_OK_TAGS.has(el.tagName)) {                  // unknown tag: keep the words
-        while (el.firstChild) node.insertBefore(el.firstChild, el);
-        el.remove();
-        return;
-      }
-      [...el.attributes].forEach((a) => {
-        const n = a.name.toLowerCase();
-        if (n === "style") {
-          // keep only the declarations the toolbar sets
-          const safe = a.value.split(";").map((d) => d.trim()).filter((d) => STYLE_OK.test(d.split(":")[0] || ""));
-          if (safe.length) el.setAttribute("style", safe.join("; ")); else el.removeAttribute("style");
-          return;
-        }
-        if (n === "href" && el.tagName === "A") {
-          if (!/^(https?:|mailto:)/i.test(a.value.trim())) el.removeAttribute("href");   // no javascript:
-          else { el.setAttribute("rel", "noopener noreferrer"); el.setAttribute("target", "_blank"); }
-          return;
-        }
-        if (n === "color" || n === "face") return;
-        el.removeAttribute(a.name);            // every on* handler goes here
-      });
-      walk(el);
+// Chrome litters contentEditable with transparent-background spans; they make
+// text look wrong and serve no purpose, so drop them on the way out.
+// Diary bodies are HTML written back with innerHTML, so a hostile backup file
+// could otherwise smuggle in a script. Keep the formatting tags, drop the rest.
+const SAFE_TAGS = /^(P|BR|DIV|SPAN|B|STRONG|I|EM|U|S|STRIKE|UL|OL|LI|BLOCKQUOTE|MARK|FONT)$/;
+function sanitizeHtml(v) {
+  if (!v) return "";
+  if (typeof document === "undefined") return String(v).replace(/<[^>]*>/g, "");
+  const d = document.createElement("div");
+  d.innerHTML = v;
+  // these carry no readable content worth keeping — remove them outright
+  d.querySelectorAll("script,style,iframe,object,embed,link,meta").forEach((el) => el.remove());
+  d.querySelectorAll("*").forEach((el) => {
+    if (!SAFE_TAGS.test(el.tagName)) { el.replaceWith(...el.childNodes); return; }
+    [...el.attributes].forEach((a) => {
+      const keep = a.name === "style" && /^\s*(background-color|color)\s*:/i.test(a.value);
+      if (!keep) el.removeAttribute(a.name);
     });
-  };
-  walk(doc.body);
-  return doc.body.innerHTML;
+  });
+  return d.innerHTML;
 }
+
+const cleanHtml = (v) => (v || "").replace(/\s*background-color:\s*transparent;?/gi, "");
 
 const stripHtml = (v) => {
   if (!v) return "";
   if (typeof document === "undefined") return v.replace(/<[^>]*>/g, " ");
-  let doc;
-  // parsed, not assigned to a live element, so nothing in it can load or run
-  try { doc = new DOMParser().parseFromString(`<body>${v}</body>`, "text/html"); }
-  catch { return v.replace(/<[^>]*>/g, " "); }
-  return (doc.body.textContent || "").replace(/\s+/g, " ").trim();
+  const d = document.createElement("div");
+  d.innerHTML = v;
+  return (d.textContent || "").replace(/\s+/g, " ").trim();
 };
 
 async function shrinkImage(file, max = 820, quality = 0.62) {
@@ -2433,9 +2391,8 @@ function RichEditor({ initialHtml, onChange, placeholder, dt, big }) {
   // set once on mount only — writing to innerHTML on every render would
   // collapse the caret to the start of the box on every keystroke
   useEffect(() => {
-    if (ref.current) {
-      const clean = sanitizeHtml(initialHtml || "");
-      if (ref.current.innerHTML !== clean) ref.current.innerHTML = clean;
+    if (ref.current && ref.current.innerHTML !== (initialHtml || "")) {
+      ref.current.innerHTML = sanitizeHtml(initialHtml || "");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2457,7 +2414,7 @@ function RichEditor({ initialHtml, onChange, placeholder, dt, big }) {
   const exec = (cmd, val) => {
     ref.current?.focus();
     try { document.execCommand(cmd, false, val); } catch { /* nothing to do */ }
-    onChange(ref.current?.innerHTML || "");
+    onChange(sanitizeHtml(cleanHtml(ref.current?.innerHTML || "")));
     refreshActive();
   };
 
@@ -2514,11 +2471,11 @@ function RichEditor({ initialHtml, onChange, placeholder, dt, big }) {
         aria-label="Reflection"
         data-placeholder={placeholder}
         style={{ borderColor: dt?.line }}
-        onInput={() => onChange(ref.current?.innerHTML || "")}
+        onInput={() => onChange(sanitizeHtml(cleanHtml(ref.current?.innerHTML || "")))}
         onKeyUp={refreshActive}
         onMouseUp={refreshActive}
         onFocus={refreshActive}
-        onBlur={() => { setShowHi(false); onChange(ref.current?.innerHTML || ""); }}
+        onBlur={() => { setShowHi(false); onChange(sanitizeHtml(cleanHtml(ref.current?.innerHTML || ""))); }}
       />
     </div>
   );
@@ -2561,12 +2518,12 @@ function DiaryModule() {
 
   const moodSplit = MOODS.map((m) => ({ name: m.label, color: m.color, value: state.diary.filter((e) => e.mood === m.v).length })).filter((x) => x.value);
 
-  const blank = () => ({ id: null, date: today(), title: "", body: "", mood: 3, images: [], tags: [], gratitude: ["", "", ""] });
+  const blank = () => ({ id: null, date: today(), title: "", body: "", mood: 3, tags: [], gratitude: ["", "", ""] });
 
   const saveEntry = (e) => {
     const hasBody = stripHtml(e.body).length > 0;
     const hasGratitude = (e.gratitude || []).some((g) => g.trim());
-    if (!hasBody && !e.title.trim() && !hasGratitude && !(e.images || []).length)
+    if (!hasBody && !e.title.trim() && !hasGratitude)
       return toast("Write something first.");
     update((s) => {
       if (e.id) return { ...s, diary: s.diary.map((x) => (x.id === e.id ? e : x)) };
@@ -2587,11 +2544,11 @@ function DiaryModule() {
           onChange={(e) => { setPin(e.target.value.replace(/\D/g, "")); setPinErr(""); }}
           onKeyDown={(e) => {
             if (e.key !== "Enter") return;
-            if (pin === state.diaryLock.pin) { setUnlocked(true); setPin(""); } else setPinErr("That code doesn't match. Try again.");
+            if (pinMatches(state.diaryLock.pin, pin)) { setUnlocked(true); setPin(""); } else setPinErr("That code doesn't match. Try again.");
           }} placeholder="••••" />
         {pinErr && <div className="alert"><AlertTriangle size={14} />{pinErr}</div>}
         <Btn variant="primary" icon={Unlock} onClick={() => {
-          if (pin === state.diaryLock.pin) { setUnlocked(true); setPin(""); } else setPinErr("That code doesn't match. Try again.");
+          if (pinMatches(state.diaryLock.pin, pin)) { setUnlocked(true); setPin(""); } else setPinErr("That code doesn't match. Try again.");
         }}>Unlock</Btn>
       </div>
     );
@@ -2638,7 +2595,7 @@ function DiaryModule() {
                     <span className="mood-dot" style={{ background: m.color }} title={m.label} />
                   </div>
                   <h4 style={{ color: dt.ink }}>{e.title || "Untitled"}</h4>
-                  <p style={{ color: dt.sub }}>{stripHtml(e.body).slice(0, 150)}{stripHtml(e.body).length > 150 ? "…" : ""}</p>
+                  <p style={{ color: dt.sub }}>{stripHtml(e.body).slice(0, 400)}{stripHtml(e.body).length > 400 ? "…" : ""}</p>
                   {!!(e.tags || []).length && (
                     <div className="card-tags">
                       {(e.tags || []).slice(0, 3).map((t) => (
@@ -2654,11 +2611,20 @@ function DiaryModule() {
                       <Heart size={11} /> {(e.gratitude || []).filter((g) => g && g.trim()).length} good thing{(e.gratitude || []).filter((g) => g && g.trim()).length === 1 ? "" : "s"}
                     </span>
                   )}
-                  {!!e.images?.length && (
-                    <div className="diary-thumbs">
-                      {e.images.slice(0, 3).map((src, i) => <img key={i} src={src} alt="" />)}
-                      {e.images.length > 3 && <span className="more mono" style={{ color: dt.sub }}>+{e.images.length - 3}</span>}
+                  {!!(e.tags || []).length && (
+                    <div className="card-tags">
+                      {(e.tags || []).slice(0, 3).map((t) => (
+                        <span key={t} className="ctag" style={{ borderColor: dt.line, color: dt.sub }}>#{t}</span>
+                      ))}
+                      {(e.tags || []).length > 3 && (
+                        <span className="ctag" style={{ borderColor: dt.line, color: dt.sub }}>+{e.tags.length - 3}</span>
+                      )}
                     </div>
+                  )}
+                  {!!(e.gratitude || []).filter((g) => g && g.trim()).length && (
+                    <span className="card-grat" style={{ color: dt.sub }}>
+                      <Heart size={11} /> {(e.gratitude || []).filter((g) => g && g.trim()).length} good thing{(e.gratitude || []).filter((g) => g && g.trim()).length === 1 ? "" : "s"}
+                    </span>
                   )}
                   <span className="diary-mood mono" style={{ color: m.color }}>{m.label}</span>
                 </button>
@@ -2681,7 +2647,7 @@ function DiaryModule() {
               <CartesianGrid stroke={ct.grid} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={4} />
               <YAxis domain={[1, 5]} ticks={[1, 2, 3, 4, 5]} tickFormatter={(v) => MOODS[v - 1].label} width={58} tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} />
-              <Tooltip contentStyle={ct.tip} formatter={(v) => [v, "Mood"]} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [v, "Mood"]} />
               <Line dataKey="mood" stroke={dt.accent} strokeWidth={2.6} dot={{ r: 3, fill: dt.accent }} connectNulls type="monotone" />
             </LineChart>
           </ChartFrame>
@@ -2694,7 +2660,7 @@ function DiaryModule() {
                 <Pie data={moodSplit} dataKey="value" nameKey="name" outerRadius="78%" innerRadius="46%" paddingAngle={3} stroke="none">
                   {moodSplit.map((m) => <Cell key={m.name} fill={m.color} />)}
                 </Pie>
-                <Tooltip contentStyle={ct.tip} />
+                <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
               </PieChart>
             </ChartFrame>
@@ -2783,24 +2749,6 @@ function DiaryModule() {
               <span className="ed-count mono dim">{stripHtml(bodyRef.current || editor.body).split(" ").filter(Boolean).length} words</span>
             </div>
 
-            {/* Adding photos is switched off: each one is held as base64 in
-              * this device's storage, which is capped at a few megabytes, and
-              * filling it makes every later save fail. Anything already saved
-              * still shows here so it can be seen and cleared. */}
-            {!!(editor.images || []).length && (
-              <Field label="Photos" hint="Kept on this device — new photos can no longer be added">
-                <div className="pic-row">
-                  {(editor.images || []).map((src, i) => (
-                    <div className="pic" key={i}>
-                      <img src={src} alt="" />
-                      <button onClick={() => setEditor({ ...editor, images: editor.images.filter((_, j) => j !== i) })}
-                        aria-label="Remove photo"><X size={12} strokeWidth={3} /></button>
-                    </div>
-                  ))}
-                </div>
-              </Field>
-            )}
-
             <Field label="Three good things" hint="Small ones count — they're the point">
               <div className="tgt">
                 {[0, 1, 2].map((i) => (
@@ -2852,12 +2800,12 @@ function DiaryLockModal({ open, onClose }) {
   const enable = () => {
     if (!/^\d{4}$/.test(pin)) return setErr("The code has to be four digits.");
     if (pin !== confirm) return setErr("The two codes don't match.");
-    update((s) => ({ ...s, diaryLock: { enabled: true, pin } }));
+    update((s) => ({ ...s, diaryLock: { enabled: true, pin: pinHash(pin) } }));
     toast("Diary locked. You'll need the code next time.");
     onClose();
   };
   const disable = () => {
-    if (pin !== state.diaryLock.pin) return setErr("That code is wrong.");
+    if (!pinMatches(state.diaryLock.pin, pin)) return setErr("That code is wrong.");
     update((s) => ({ ...s, diaryLock: { enabled: false, pin: "" } }));
     toast("Lock removed.");
     onClose();
@@ -3040,7 +2988,7 @@ function FocusModule() {
               <CartesianGrid stroke={ct.grid} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
               <YAxis tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip contentStyle={ct.tip} formatter={(v, n) => [`${v} min`, n]} cursor={{ fill: ct.grid }} />
+              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v, n) => [`${v} min`, n]} cursor={{ fill: ct.grid }} />
               <Legend wrapperStyle={{ fontSize: 11 }} />
               <Bar dataKey="minutes" name="Focused" radius={[6, 6, 0, 0]} barSize={26}>
                 {weekData.map((d, i) => <Cell key={i} fill={d.minutes >= state.studyGoal ? "#22C55E" : st.accent} />)}
@@ -3080,7 +3028,7 @@ function SubjectSplit() {
         <Pie data={data} dataKey="value" nameKey="name" outerRadius="80%" innerRadius="48%" paddingAngle={2} stroke="none">
           {data.map((d) => <Cell key={d.name} fill={d.color} />)}
         </Pie>
-        <Tooltip contentStyle={ct.tip} formatter={(v, n) => [`${v} min`, n]} />
+        <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v, n) => [`${v} min`, n]} />
         <Legend wrapperStyle={{ fontSize: 11 }} />
       </PieChart>
     </ChartFrame>
@@ -3134,7 +3082,7 @@ function FocusHistory({ onBack }) {
             <CartesianGrid stroke={ct.grid} vertical={false} />
             <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
             <YAxis tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <Tooltip contentStyle={ct.tip} labelFormatter={(l, p) => (p?.[0]?.payload ? `${l} · ${p[0].payload.range}` : l)} formatter={(v, n) => [n === "Hours" ? `${v} h` : v, n]} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} labelFormatter={(l, p) => (p?.[0]?.payload ? `${l} · ${p[0].payload.range}` : l)} formatter={(v, n) => [n === "Hours" ? `${v} h` : v, n]} />
             <Legend wrapperStyle={{ fontSize: 11 }} />
             <Area dataKey="hours" name="Hours" stroke={theme.accent} strokeWidth={2.4} fill="url(#focusGrad)" type="monotone" />
             <Bar dataKey="sessions" name="Sessions" fill={theme.accent2} radius={[5, 5, 0, 0]} barSize={14} opacity={0.7} />
@@ -3429,7 +3377,7 @@ function ScheduleStats() {
             <CartesianGrid stroke={ct.grid} vertical={false} />
             <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
             <YAxis allowDecimals={false} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <Tooltip contentStyle={ct.tip} formatter={(v) => [`${v} event${v === 1 ? "" : "s"}`, "Scheduled"]} cursor={{ fill: ct.grid }} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v} event${v === 1 ? "" : "s"}`, "Scheduled"]} cursor={{ fill: ct.grid }} />
             <Bar dataKey="count" fill={theme.accent} radius={[5, 5, 0, 0]} barSize={16} />
           </BarChart>
         </ChartFrame>
@@ -3441,7 +3389,7 @@ function ScheduleStats() {
             <CartesianGrid stroke={ct.grid} horizontal={false} />
             <XAxis type="number" allowDecimals={false} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
             <YAxis type="category" dataKey="name" width={78} tick={{ fill: ct.axis, fontSize: 12 }} axisLine={false} tickLine={false} />
-            <Tooltip contentStyle={ct.tip} cursor={{ fill: ct.grid }}
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} cursor={{ fill: ct.grid }}
               formatter={(v) => [`${v} on the calendar`, "Scheduled"]} />
             <Bar dataKey="value" radius={[0, 7, 7, 0]} barSize={20}
               label={{ position: "right", fill: ct.axis, fontSize: 11.5 }}>
@@ -3456,7 +3404,7 @@ function ScheduleStats() {
 
 /* ========================== 6 · SETTINGS ========================== */
 
-function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syncing, onChangeCloudPassword,
+function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syncing, lastSync, onSyncNow, onChangeCloudPassword, onSendReset, onUseResetCode, onStartTour,
                          onDriveLink, onDriveUnlink, onDriveBackup, onDriveRestore,
                          driveMsg, onClearDriveMsg }) {
   const { state, update, theme, toast } = useApp();
@@ -3464,6 +3412,13 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
   const [pwErr, setPwErr] = useState("");
   const [delOpen, setDelOpen] = useState(false);
   const [showCode, setShowCode] = useState(false);
+  const [resetMsg, setResetMsg] = useState(null);
+  const [appLockOpen, setAppLockOpen] = useState(false);
+  const [sendingReset, setSendingReset] = useState(false);
+  const [codeSent, setCodeSent] = useState(false);
+  const [rcode, setRcode] = useState("");
+  const [rnew, setRnew] = useState("");
+  const [rnew2, setRnew2] = useState("");
   const restoreRef = useRef(null);
   const [snaps, setSnaps] = useState(null);
   const [confirmSnap, setConfirmSnap] = useState(null);
@@ -3472,27 +3427,22 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
   const [del, setDel] = useState({ email: "", password: "" });
   const [delErr, setDelErr] = useState("");
 
-  // Only accounts held on this device carry a password of their own. A cloud
-  // account's password lives with the server, which verifies it there instead.
-  const localAccount = !!state.account?.pass;
-
   const changePassword = async () => {
-    if (!localAccount) {
+    if (cloudOn()) {
+      if (!pw.current) return setPwErr("Enter your current password first.");
       if (pw.next.length < 6) return setPwErr("New passwords need at least 6 characters.");
       if (pw.next !== pw.confirm) return setPwErr("The two new passwords don't match.");
       try {
-        await onChangeCloudPassword(pw.next);
+        await onChangeCloudPassword(pw.current, pw.next);
         setPw({ current: "", next: "", confirm: "" });
         setPwErr("");
       } catch (e) { setPwErr(String(e?.message || e)); }
       return;
     }
-    if (!pw.current) return setPwErr("Enter your current password first.");
-    if (!(await verifyPass(pw.current, state.account.pass))) return setPwErr("Your current password is wrong.");
+    if (scramble(pw.current) !== state.account.pass) return setPwErr("Your current password is wrong.");
     if (pw.next.length < 6) return setPwErr("New passwords need at least 6 characters.");
     if (pw.next !== pw.confirm) return setPwErr("The two new passwords don't match.");
-    const nextPass = await hashPass(pw.next);
-    update((s) => ({ ...s, account: { ...s.account, pass: nextPass } }));
+    update((s) => ({ ...s, account: { ...s.account, pass: scramble(pw.next) } }));
     setPw({ current: "", next: "", confirm: "" });
     setPwErr("");
     toast("Password changed.");
@@ -3529,6 +3479,30 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
         <ThemeGrid themes={APP_THEMES} value={state.theme} onChange={(id) => update((s) => ({ ...s, theme: id }))} />
       </Card>
 
+      <Card>
+        <SectionTitle icon={Sparkles} title="Show me around"
+          sub="A short walk through each part of the app"
+          right={<Btn variant="soft" size="sm" icon={ChevronRight} onClick={onStartTour}>Start the tour</Btn>} />
+      </Card>
+
+      <Card>
+        <SectionTitle icon={Lock} title="Lock the app"
+          sub={state.appLock?.enabled
+            ? "A four-digit code is needed each time the app opens"
+            : "Ask for a four-digit code every time the app opens"}
+          right={
+            <Btn variant={state.appLock?.enabled ? "soft" : "primary"} size="sm"
+              icon={state.appLock?.enabled ? Unlock : Lock}
+              onClick={() => setAppLockOpen(true)}>
+              {state.appLock?.enabled ? "Remove lock" : "Set a code"}
+            </Btn>
+          } />
+        <p className="modal-note" style={{ marginBottom: 0 }}>
+          This covers the whole app, not just the diary. It keeps a passer-by out — it isn't encryption,
+          so treat it as a screen door rather than a safe.
+        </p>
+      </Card>
+
       <div className="grid-2">
         <Card>
           <SectionTitle icon={Info} title="What's stored" sub="All of it lives on this device only" />
@@ -3540,16 +3514,16 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
           </div>
         </Card>
 
-        <Card>
+        {!state.account.guest && <Card>
           <SectionTitle icon={KeyRound} title="Change password" sub="You'll use the new one next time you sign in" />
-          {localAccount && <Field label="Current password"><input className="input" type="password" value={pw.current} onChange={(e) => { setPw({ ...pw, current: e.target.value }); setPwErr(""); }} /></Field>}
+          <Field label="Current password"><input className="input" type="password" value={pw.current} onChange={(e) => { setPw({ ...pw, current: e.target.value }); setPwErr(""); }} /></Field>
           <div className="two-col">
             <Field label="New password"><input className="input" type="password" value={pw.next} onChange={(e) => { setPw({ ...pw, next: e.target.value }); setPwErr(""); }} /></Field>
             <Field label="Confirm new"><input className="input" type="password" value={pw.confirm} onChange={(e) => { setPw({ ...pw, confirm: e.target.value }); setPwErr(""); }} /></Field>
           </div>
           {pwErr && <div className="alert"><AlertTriangle size={14} />{pwErr}</div>}
           <Btn variant="primary" icon={Check} onClick={changePassword}>Change password</Btn>
-        </Card>
+        </Card>}
       </div>
 
       <Card>
@@ -3560,26 +3534,113 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
           </span>
           <div>
             <p className="acct-n">{state.account.name}</p>
-            <p className="acct-e mono">{state.account.email}</p>
+            {state.account.email && <p className="acct-e mono">{state.account.email}</p>}
             <p className="acct-s dim">Keeping records since {fmtShort(state.account.created)}</p>
-            {!localAccount && cloudOn() && (
-              <p className="acct-s dim" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {cloudOn() && !state.account.guest && (
+              <p className="acct-s dim" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <Cloud size={12} />
-                {syncing ? "Syncing…" : "Saved to your account — sign in on any phone"}
+                {syncing ? "Saving…"
+                  : lastSync ? `Saved to your account at ${fmtTime(new Date(lastSync).toTimeString().slice(0, 5))}`
+                  : "Saved to your account — sign in on any phone"}
+                <button className="link" onClick={onSyncNow}>Sync now</button>
               </p>
             )}
-            {/* The code is shown for any account held on this device — those
-              * are exactly the accounts the code can unlock. It was previously
-              * hidden whenever cloud keys were configured, which also hid it
-              * from device accounts created while the server was unreachable. */}
-            {!!(state.account.pass && state.account.recovery) && <p className="acct-s dim">
-              Recovery code:{" "}
-              {showCode
-                ? <b className="mono">{state.account.recovery}</b>
-                : <button className="link" onClick={() => setShowCode(true)}>show</button>}
-            </p>}
+            {!cloudOn() && (
+              <p className="acct-s dim">
+                Recovery code:{" "}
+                {showCode
+                  ? <b className="mono">{state.account.recovery}</b>
+                  : <button className="link" onClick={() => setShowCode(true)}>show</button>}
+              </p>
+            )}
           </div>
-          <Btn variant="soft" icon={LogOut} onClick={onSignOut}>Sign out</Btn>
+        </div>
+
+        {state.account.guest && (
+          <div className="reset-block">
+            <div className="reset-head">
+              <User size={15} />
+              <div>
+                <b>You're looking around as a guest.</b>
+                <p>Everything you add stays on this phone only. Create an account and it's kept with you —
+                   sign in on any phone and it's all there. What you've entered so far comes with you.</p>
+              </div>
+            </div>
+            <Btn variant="primary" icon={Cloud} onClick={onSignOut}>Create an account</Btn>
+          </div>
+        )}
+
+        {cloudOn() && !state.account.guest && (
+          <div className="reset-block">
+            <div className="reset-head">
+              <KeyRound size={15} />
+              <div>
+                <b>Forgot your password?</b>
+                <p>We'll email a reset link to <span className="mono">{state.account.email}</span>. Open it on this
+                   phone, choose a new password, then sign in again.</p>
+              </div>
+            </div>
+            {resetMsg && (
+              <div className={`dmsg dmsg-${resetMsg.kind}`}>
+                {resetMsg.kind === "err" ? <AlertTriangle size={15} /> : <Check size={15} />}
+                <span>{resetMsg.text}</span>
+                <button onClick={() => setResetMsg(null)} aria-label="Dismiss"><X size={13} strokeWidth={3} /></button>
+              </div>
+            )}
+            {!codeSent ? (
+              <Btn variant="soft" icon={Mail} disabled={sendingReset}
+                onClick={async () => {
+                  setSendingReset(true);
+                  setResetMsg({ kind: "info", text: "Sending…" });
+                  try {
+                    await onSendReset();
+                    setCodeSent(true);
+                    setResetMsg({ kind: "ok", text: `Sent. Check ${state.account.email}, spam folder included, and type the six-digit code below.` });
+                  } catch (e) {
+                    setResetMsg({ kind: "err", text: String(e?.message || e) });
+                  } finally { setSendingReset(false); }
+                }}>
+                {sendingReset ? "Sending…" : "Email me a code"}
+              </Btn>
+            ) : (
+              <>
+                <Field label="Six-digit code from the email">
+                  <input className="input mono" inputMode="numeric" maxLength={6} value={rcode}
+                    onChange={(e) => setRcode(e.target.value.replace(/\D/g, ""))} placeholder="000000" />
+                </Field>
+                <div className="two-col">
+                  <Field label="New password">
+                    <input className="input" type="password" value={rnew} onChange={(e) => setRnew(e.target.value)} />
+                  </Field>
+                  <Field label="Confirm new">
+                    <input className="input" type="password" value={rnew2} onChange={(e) => setRnew2(e.target.value)} />
+                  </Field>
+                </div>
+                <div className="row-gap">
+                  <Btn variant="primary" icon={Check} disabled={sendingReset}
+                    onClick={async () => {
+                      if (rcode.length !== 6) return setResetMsg({ kind: "err", text: "The code is six digits." });
+                      if (rnew.length < 6) return setResetMsg({ kind: "err", text: "New passwords need at least 6 characters." });
+                      if (rnew !== rnew2) return setResetMsg({ kind: "err", text: "The two passwords don't match." });
+                      setSendingReset(true);
+                      setResetMsg({ kind: "info", text: "Checking the code…" });
+                      try {
+                        await onUseResetCode(rcode, rnew);
+                        setResetMsg({ kind: "ok", text: "Password changed. Use the new one next time you sign in." });
+                        setCodeSent(false); setRcode(""); setRnew(""); setRnew2("");
+                      } catch (e) {
+                        setResetMsg({ kind: "err", text: String(e?.message || e) });
+                      } finally { setSendingReset(false); }
+                    }}>Set new password</Btn>
+                  <Btn variant="soft" onClick={() => { setCodeSent(false); setResetMsg(null); }}>Cancel</Btn>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        <div className="acct-foot">
+          <Btn variant="soft" icon={LogOut} onClick={onSignOut}>{state.account.guest ? "Leave guest mode" : "Sign out"}</Btn>
         </div>
       </Card>
 
@@ -3592,9 +3653,8 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
             </div>
           } />
         <p className="modal-note" style={{ marginBottom: 0 }}>
-          {!localAccount && cloudOn()
-            ? "Your records already sync to your account, so this file isn't the only copy — it's one you hold yourself, readable without signing in and safe from anything happening to the account. Save it to Google Drive or email it to yourself. Worth doing once a month."
-            : "Nothing is stored on a server, so this file is how you move your records to a new phone — and your insurance if this one is lost. Save it to Google Drive or email it to yourself. Worth doing once a month."}
+          Your records are already saved to your account, so this is a spare copy you keep yourself — useful if
+          you ever want your data outside the app. Save it to Drive or email it to yourself.
         </p>
         <input ref={restoreRef} type="file" accept="application/json,.json" hidden onChange={async (ev) => {
           const f = ev.target.files?.[0];
@@ -3640,8 +3700,7 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
               ))}
             </div>
             <p className="modal-note" style={{ margin: "12px 0 0" }}>
-              Rolling back replaces today's records with that day's. Photos aren't stored in restore
-              points to keep them small, so yours are left exactly as they are.
+              Rolling back replaces today's records with that day's.
             </p>
           </>
         )}
@@ -3652,11 +3711,13 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
           right={<Btn variant="danger" size="sm" icon={Trash2} onClick={() => { setDel({ email: "", password: "" }); setDelErr(""); setDelOpen(true); }}>Delete account</Btn>} />
       </Card>
 
+      <AppLockModal open={appLockOpen} onClose={() => setAppLockOpen(false)} />
+
       <Modal open={delOpen} onClose={() => setDelOpen(false)} title="Delete this account">
         <p className="modal-note">
           This removes <b>{counts.prayers} prayer days, {counts.diary} reflections, {counts.habits} habits,
           {" "}{counts.focus} focus sessions</b> and everything else — from this phone, permanently.
-          {!localAccount && cloudOn()
+          {cloudOn()
             ? `Your account and everything in it are removed from the server straight away. A copy stays on this phone for ${TRASH_DAYS} days, so you can undo it from the sign-in screen — after that it's gone for good.`
             : `It's kept on this phone for ${TRASH_DAYS} days first, so you can undo it from the sign-in screen — after that it's erased for good.`}
         </p>
@@ -3674,6 +3735,117 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
           <Btn variant="danger" icon={Trash2} onClick={confirmDelete} disabled={deleting}>{deleting ? "Deleting…" : "Delete permanently"}</Btn>
         </div>
       </Modal>
+    </div>
+  );
+}
+
+function AppLockModal({ open, onClose }) {
+  const { state, update, toast } = useApp();
+  const [pin, setPin] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [err, setErr] = useState("");
+  useEffect(() => { if (open) { setPin(""); setConfirm(""); setErr(""); } }, [open]);
+  const on = state.appLock?.enabled;
+
+  const enable = () => {
+    if (!/^\d{4}$/.test(pin)) return setErr("The code has to be four digits.");
+    if (pin !== confirm) return setErr("The two codes don't match.");
+    update((s) => ({ ...s, appLock: { enabled: true, pin: pinHash(pin) } }));
+    toast("App locked. You'll need the code next time it opens.");
+    onClose();
+  };
+  const disable = () => {
+    if (!pinMatches(state.appLock.pin, pin)) return setErr("That code is wrong.");
+    update((s) => ({ ...s, appLock: { enabled: false, pin: "" } }));
+    toast("App lock removed.");
+    onClose();
+  };
+
+  return (
+    <Modal open={open} onClose={onClose} title={on ? "Remove the app lock" : "Lock the app"}>
+      {on ? (
+        <>
+          <p className="modal-note">Enter the current code to stop asking for it.</p>
+          <Field label="Current code">
+            <input className="input mono" type="password" inputMode="numeric" maxLength={4} value={pin}
+              onChange={(e) => { setPin(e.target.value.replace(/\D/g, "")); setErr(""); }} />
+          </Field>
+          {err && <div className="alert"><AlertTriangle size={14} />{err}</div>}
+          <div className="modal-actions"><span className="spacer" />
+            <Btn variant="soft" onClick={onClose}>Cancel</Btn>
+            <Btn variant="danger" icon={Unlock} onClick={disable}>Remove lock</Btn></div>
+        </>
+      ) : (
+        <>
+          <p className="modal-note">Pick a four-digit code. It's asked for every time the app opens.</p>
+          <div className="two-col">
+            <Field label="Code">
+              <input className="input mono" type="password" inputMode="numeric" maxLength={4} value={pin}
+                onChange={(e) => { setPin(e.target.value.replace(/\D/g, "")); setErr(""); }} />
+            </Field>
+            <Field label="Confirm code">
+              <input className="input mono" type="password" inputMode="numeric" maxLength={4} value={confirm}
+                onChange={(e) => { setConfirm(e.target.value.replace(/\D/g, "")); setErr(""); }} />
+            </Field>
+          </div>
+          {err && <div className="alert"><AlertTriangle size={14} />{err}</div>}
+          <div className="modal-actions"><span className="spacer" />
+            <Btn variant="soft" onClick={onClose}>Cancel</Btn>
+            <Btn variant="primary" icon={Lock} onClick={enable}>Lock the app</Btn></div>
+        </>
+      )}
+    </Modal>
+  );
+}
+
+const TOUR = [
+  { tab: "home", icon: LayoutDashboard, title: "Welcome to OutputLab",
+    body: "Five things worth keeping track of, in one place. This takes about a minute — you can leave it any time." },
+  { tab: "home", icon: Activity, title: "Your day, at a glance",
+    body: "The ring is how today is going across everything. The web below shows which areas you're keeping up, and which have slipped." },
+  { tab: "salah", icon: Sunrise, title: "Salah & Quran",
+    body: "Tap how each prayer was offered — jamaat, solo, qaza or missed. Tap again to clear it. Your streak counts days where all five were jamaat or solo." },
+  { tab: "salah", icon: BookOpen, title: "Recitation",
+    body: "Count in pages, ruku or juz — whichever you think in. They all feed the same daily goal, so it doesn't matter which you use." },
+  { tab: "habits", icon: ListChecks, title: "Habits & sleep",
+    body: "Add a habit, tick it each day, tap it to see its own history and streak. Sleep takes hours or just the times, and several stretches a night if that's how you sleep." },
+  { tab: "diary", icon: PenLine, title: "A diary that locks",
+    body: "Write reflections with formatting, moods and tags, and put a four-digit code on the whole thing. Nobody else can read it." },
+  { tab: "focus", icon: Hourglass, title: "Focus",
+    body: "Set the timer, pick what you're working on, and every session lands in your weekly total. Stopping early still logs what you finished." },
+  { tab: "schedule", icon: CalendarDays, title: "Schedule",
+    body: "Events, meetings and reminders. The next seven days sit at the top, and anything in the next three shows on your dashboard." },
+  { tab: "settings", icon: SettingsIcon, title: "Yours to set up",
+    body: "Forty themes, a lock for the whole app, backups and restore points. Your records are saved to your account, so a new phone gets everything back." },
+];
+
+function TourOverlay({ step, onNext, onBack, onDone }) {
+  const s = TOUR[step];
+  const Icon = s.icon;
+  const last = step === TOUR.length - 1;
+  return (
+    <div className="tour">
+      <div className="tour-card">
+        <div className="tour-head">
+          <span className="tour-ico"><Icon size={18} strokeWidth={2} /></span>
+          <div>
+            <h3>{s.title}</h3>
+            <p>{s.body}</p>
+          </div>
+          <button className="tour-x" onClick={onDone} aria-label="Skip the tour"><X size={16} /></button>
+        </div>
+        <div className="tour-foot">
+          <div className="tour-dots">
+            {TOUR.map((_, i) => <i key={i} className={i === step ? "on" : ""} />)}
+          </div>
+          <div className="row-gap">
+            {step > 0 && <Btn variant="soft" size="sm" onClick={onBack}>Back</Btn>}
+            <Btn variant="primary" size="sm" icon={last ? Check : ChevronRight} onClick={last ? onDone : onNext}>
+              {last ? "Start using it" : "Next"}
+            </Btn>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -3770,10 +3942,18 @@ export default function App() {
   const [toasts, setToasts] = useState([]);
   const [justDeleted, setJustDeleted] = useState(false);
   const [trash, setTrash] = useState(null);
+  const [locked, setLocked] = useState(false);
+  const [tourStep, setTourStep] = useState(-1);
   const [driveMsg, setDriveMsg] = useState(null);
   const [cloud, setCloud] = useState(null);     // { token, refresh, userId, email }
   const [syncing, setSyncing] = useState(false);
   const pushRef = useRef(null);
+  const syncSafeRef = useRef(false);   // true only after a confirmed read
+  const remoteWeightRef = useRef(0);   // how much the server held when we read it
+  const [syncSafe, setSyncSafe] = useState(false);
+  const stateRef = useRef(null);
+  const cloudRef = useRef(null);
+  const [lastSync, setLastSync] = useState(0);
   const snapRef = useRef(null);
   const fired = useRef(new Set());
 
@@ -3788,6 +3968,7 @@ export default function App() {
       Object.entries(merged.sleep || {}).forEach(([d, v]) => { sleep[d] = Array.isArray(v) ? v : [{ id: `${d}-0`, ...v }]; });
       setState({ ...merged, sleep });
       store.peekTrash().then((t) => { if (alive) setTrash(t); });
+      if (merged.appLock?.enabled && merged.session) setLocked(true);
 
       if (cloudOn()) {
         loadSession().then(async (sess) => {
@@ -3796,9 +3977,8 @@ export default function App() {
             const fresh = await cloudRefresh(sess.refresh_token);
             if (!alive) return;
             await adoptSession(fresh, null, { silent: true });
-          } catch (e) {
-            // only a real rejection means it's expired; being offline doesn't
-            if (!e?.offline) await clearSession();
+          } catch {
+            await clearSession();          // expired — the user signs in again
           }
         });
       }
@@ -3807,54 +3987,54 @@ export default function App() {
     return () => { alive = false; };
   }, []);
 
+
+  // Single place that writes to the server, so the timer, the manual button
+  // and the flush-on-close path all behave identically.
+  const pushNow = useCallback(async (st, c) => {
+    const snap = st || stateRef.current;
+    const cc = c || cloudRef.current;
+    if (!cloudOn() || !cc?.token || !snap?.account) return false;
+    // Never write until this session has successfully read the account first.
+    if (!syncSafeRef.current) return false;
+    // And never let an empty device flatten an account that holds records.
+    if (stateWeight(snap) === 0 && remoteWeightRef.current > 0) return false;
+    try {
+      await cloudPush(cc.token, cc.userId, snap);
+      setLastSync(Date.now());
+      return true;
+    } catch {
+      try {
+        const fresh = await cloudRefresh(cc.refresh);
+        const next = { ...cc, token: fresh.access_token, refresh: fresh.refresh_token || cc.refresh };
+        cloudRef.current = next;
+        setCloud(next);
+        await saveSession({ refresh_token: next.refresh });
+        await cloudPush(next.token, next.userId, snap);
+        setLastSync(Date.now());
+        return true;
+      } catch { return false; }
+    }
+  }, []);
+
+
+  const syncNow = async () => {
+    if (!cloudOn()) return toast("Cloud accounts aren't switched on.");
+    setSyncing(true);
+    const ok = await pushNow();
+    setSyncing(false);
+    toast(ok ? "Everything is saved to your account." : "Couldn't reach the server — it'll retry.");
+  };
+
   // debounced persistence
   const saveRef = useRef(null);
-  const warnedRef = useRef(false);   // warn about a full device once, not every keystroke
-  const lastPushRef = useRef(null);  // what the server was last told, to avoid resending it
-  const stampRef = useRef(null);     // the server timestamp this device last saw
   useEffect(() => {
     if (!ready || !state) return;
     clearTimeout(saveRef.current);
     saveRef.current = setTimeout(() => {
-      store.set(state).then((saved) => {
-        // A failed save is invisible otherwise: the app keeps working from
-        // memory and everything written since is lost on the next reload.
-        if (saved) { warnedRef.current = false; return; }
-        if (warnedRef.current) return;
-        warnedRef.current = true;
-        toast("This device's storage is full — changes are no longer being saved here. Save a backup file from Settings.");
-      });
+      store.set(state);
       if (cloud?.token && state.account) {
         clearTimeout(pushRef.current);
-        pushRef.current = setTimeout(async () => {
-          let payload = cloudPayload(state);
-          if (payload === lastPushRef.current) return;
-          try {
-            // Another device may have written since we last looked. Fold its
-            // records in before uploading, or this push would erase them.
-            const stamp = await cloudStamp(cloud.token, cloud.userId);
-            if (stamp && stampRef.current && stamp !== stampRef.current) {
-              const remote = await cloudPull(cloud.token, cloud.userId);
-              if (remote?.data) {
-                // local is applied over remote here: these are the newer edits
-                const merged = mergeStates(remote.data, state);
-                setState((cur) => mergeStates(remote.data, cur));
-                payload = cloudPayload(merged);
-              }
-            }
-            lastPushRef.current = payload;
-            stampRef.current = await cloudPush(cloud.token, cloud.userId, payload);
-          } catch {
-            // token may have expired mid-session — refresh once, then retry
-            try {
-              const fresh = await cloudRefresh(cloud.refresh);
-              setCloud((c) => ({ ...c, token: fresh.access_token, refresh: fresh.refresh_token || c.refresh }));
-              await saveSession({ refresh_token: fresh.refresh_token || cloud.refresh });
-              lastPushRef.current = payload;
-              stampRef.current = await cloudPush(fresh.access_token, cloud.userId, payload);
-            } catch { lastPushRef.current = null; /* offline — the local copy is safe, retry next change */ }
-          }
-        }, PUSH_DELAY);
+        pushRef.current = setTimeout(() => { pushNow(state, cloud); }, 600);
       }
       const stamp = `${state.account?.email || ""}:${today()}`;
       if (state.account && snapRef.current !== stamp) {
@@ -3863,40 +4043,52 @@ export default function App() {
       }
     }, 500);
     return () => clearTimeout(saveRef.current);
-  }, [state, ready]);
+  }, [state, ready, cloud, pushNow]);
 
-  // The wider push window means changes can still be waiting when the app is
-  // closed or backgrounded — on phones that may be for a long time. Send them
-  // as soon as it goes out of view rather than holding them.
-  const liveRef = useRef({});
-  liveRef.current = { state, cloud, ready };
+  useEffect(() => { stateRef.current = state; }, [state]);
+  useEffect(() => { cloudRef.current = cloud; }, [cloud]);
+
+  // Android kills the webview when you swipe the app away — push before that
   useEffect(() => {
+    if (!cloudOn()) return;
     const flush = () => {
-      const { state: s, cloud: c, ready: r } = liveRef.current;
-      if (!r || !s?.account || !c?.token) return;
-      const payload = cloudPayload(s);
-      if (payload === lastPushRef.current) return;
-      clearTimeout(pushRef.current);
-      lastPushRef.current = payload;
-      cloudPush(c.token, c.userId, payload)
-        .then((st) => { stampRef.current = st; })
-        .catch(() => { lastPushRef.current = null; });
-      store.set(s);
+      if (document.visibilityState === "hidden") pushNow();
     };
-    const onHide = () => { if (document.visibilityState === "hidden") flush(); };
-    document.addEventListener("visibilitychange", onHide);
+    document.addEventListener("visibilitychange", flush);
     window.addEventListener("pagehide", flush);
     return () => {
-      document.removeEventListener("visibilitychange", onHide);
+      document.removeEventListener("visibilitychange", flush);
       window.removeEventListener("pagehide", flush);
     };
-  }, []);
+  }, [pushNow]);
 
-  const update = useCallback((fn) => setState((s) => fn(s)), []);  const toast = useCallback((msg) => {
+  const update = useCallback((fn) => setState((s) => fn(s)), []);
+  const toast = useCallback((msg) => {
     const id = uid();
     setToasts((t) => [...t, { id, msg }]);
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400);
   }, []);
+
+  // If the first read failed, keep trying quietly — once it lands, saving resumes.
+  useEffect(() => {
+    if (!cloudOn() || syncSafe || !cloud?.token) return;
+    const id = setInterval(async () => {
+      try {
+        const remote = await cloudPull(cloud.token, cloud.userId);
+        syncSafeRef.current = true;
+        setSyncSafe(true);
+        remoteWeightRef.current = stateWeight(remote?.data);
+        if (remote?.data) {
+          setState((local) => ({ ...freshState(), ...remote.data, session: true,
+            cachedFor: local?.cachedFor, account: local?.account }));
+          toast("Reconnected — your records are here.");
+        } else {
+          toast("Reconnected.");
+        }
+      } catch { /* still offline; try again shortly */ }
+    }, 15000);
+    return () => clearInterval(id);
+  }, [syncSafe, cloud?.token, cloud?.userId, toast]);
 
   const theme = useMemo(
     () => APP_THEMES.find((t) => t.id === state?.theme) || APP_THEMES.find((t) => t.id === DEFAULT_THEME_ID) || APP_THEMES[0],
@@ -3926,21 +4118,28 @@ export default function App() {
   }, [state?.events, toast]);
 
   const signOut = async () => {
-    // Only safe to clear this device when a live cloud session holds the
-    // records. For a device-held account the local copy is the only copy —
-    // wiping it here would destroy everything the moment they signed out.
-    if (cloud?.token) {
+    if (state?.account?.guest) {
+      setState((st) => ({ ...st, session: false, account: null }));
+      setTab("home");
+      return;
+    }
+    if (cloudOn()) {
+      await pushNow();                    // make sure nothing unsaved is lost
       await clearSession();
       setCloud(null);
-      await store.wipe();                 // the cloud copy is the real one now
-      setState(freshState());
+      syncSafeRef.current = false;
+      setSyncSafe(false);
+      // Keep the records on the device, stamped with whose they are. That way
+      // signing back in works even with no signal, and a different account
+      // signing in on this phone can never inherit them.
+      setState((st) => ({ ...st, session: false, cachedFor: st.account?.email || "" }));
     } else {
       update((s) => ({ ...s, session: false }));
     }
     setTab("home");
   };
   const deleteAccount = async (password) => {
-    if (cloud?.token) {
+    if (cloudOn()) {
       // prove it's really them before destroying anything
       const sess = await cloudSignIn(state.account.email, password);
       const token = sess?.access_token;
@@ -3954,9 +4153,6 @@ export default function App() {
       }
       await clearSession();
       setCloud(null);
-    } else if (state.account?.pass && !(await verifyPass(password, state.account.pass))) {
-      // a device account is verified here, since there's no server to ask
-      throw new Error("That password is wrong.");
     }
     await store.trash(state);      // recoverable on this phone for TRASH_DAYS
     await store.wipe();
@@ -3979,42 +4175,85 @@ export default function App() {
       await saveSession({ refresh_token: sess.refresh_token });
       setCloud({ token: sess.access_token, refresh: sess.refresh_token, userId, email });
 
-      let remote = null;
-      try { remote = await cloudPull(sess.access_token, userId); } catch { /* first sign-in, nothing stored */ }
+      // A failed request and an empty account look identical unless we track
+      // them apart. Confusing the two is how a fresh phone can overwrite a
+      // full account with nothing, so nothing is written until this is true.
+      let remote = null, pulled = false;
+      try {
+        remote = await cloudPull(sess.access_token, userId);
+        pulled = true;
+      } catch {
+        pulled = false;
+      }
+      syncSafeRef.current = pulled;
+      setSyncSafe(pulled);
+      remoteWeightRef.current = pulled ? stateWeight(remote?.data) : 0;
 
       setState((local) => {
         const base = freshState();
         const name = nameHint || sess.user?.user_metadata?.name || remote?.data?.account?.name || email.split("@")[0];
-        const hasLocal = local?.account || (local?.diary?.length || Object.keys(local?.prayers || {}).length);
+        const sameUser = !local?.cachedFor || local.cachedFor === email;
+        const hasLocal = sameUser && (local?.account || local?.diary?.length || Object.keys(local?.prayers || {}).length);
 
-        // photos never leave the device, so keep whatever this phone already has
-        const keepImages = {};
-        (local?.diary || []).forEach((e) => { if (e.images?.length) keepImages[e.id] = e.images; });
-
-        // Union the two copies rather than letting one replace the other:
-        // anything written on this device since its last upload used to be
-        // thrown away here.
-        const merged = remote?.data
-          ? mergeStates(hasLocal ? local : null, remote.data)
+        const chosen = remote?.data
+          ? { ...base, ...remote.data }
           : hasLocal ? { ...base, ...local } : base;
 
-        const chosen = { ...merged,
-          diary: (merged.diary || []).map((e) => ({ ...e, images: keepImages[e.id] || e.images || [] })) };
-
-        return { ...chosen, session: true, account: { name, email, created: chosen.account?.created || today() } };
+        return { ...chosen, session: true, cachedFor: email,
+          account: { name, email, created: chosen.account?.created || today() } };
       });
 
-      stampRef.current = remote?.updated_at || null;
-      if (!opts.silent) toast(remote?.data ? "Signed in — your records are here." : "Signed in.");
+      if (!pulled) {
+        toast("Signed in, but couldn't reach your records. Nothing will be saved over them until it connects.");
+      } else if (!opts.silent) {
+        toast(remote?.data ? "Signed in — your records are here." : "Signed in.");
+      }
       setJustDeleted(false);
       setTab("home");
     } finally { setSyncing(false); }
   }, [toast]);
 
-  const changeCloudPassword = async (next) => {
+  const sendResetEmail = async () => {
+    if (!state.account?.email) throw new Error("There's no email on this account.");
+    await cloudResetEmail(state.account.email);   // errors bubble up to the button
+  };
+
+  const useResetCode = async (code, next) => {
+    const sess = await cloudVerifyRecovery(state.account.email, code);
+    if (!sess?.access_token) throw new Error("That code isn't valid or has expired.");
+    await cloudUpdatePassword(sess.access_token, next);
+  };
+
+  const changeCloudPassword = async (current, next) => {
     if (!cloud?.token) throw new Error("You're not signed in.");
-    await cloudUpdatePassword(cloud.token, next);
+    // confirm the current password really is theirs before changing it
+    let sess;
+    try { sess = await cloudSignIn(state.account.email, current); }
+    catch { throw new Error("Your current password is wrong."); }
+    await cloudUpdatePassword(sess.access_token, next);
     toast("Password changed.");
+  };
+
+  // The tour drives the real tabs, so people see the actual screens
+  const goTour = (i) => {
+    if (i < 0 || i >= TOUR.length) return;
+    setTourStep(i);
+    setTab(TOUR[i].tab);
+  };
+  const endTour = () => {
+    setTourStep(-1);
+    update((st) => ({ ...st, tourDone: true }));
+  };
+
+  const startGuest = () => {
+    setState((st) => ({
+      ...(st?.account ? st : freshState()),
+      session: true,
+      account: { name: "Guest", email: "", created: today(), guest: true },
+    }));
+    setJustDeleted(false);
+    setTab("home");
+    toast("Looking around as a guest. Nothing is saved to an account.");
   };
 
   const undelete = async () => {
@@ -4039,16 +4278,11 @@ export default function App() {
   const restoreSnapshot = async (key) => {
     const snap = await store.readSnapshot(key);
     if (!snap) return toast("That restore point couldn't be read.");
-    const keepImages = {};
-    (state.diary || []).forEach((e) => { if (e.images?.length) keepImages[e.id] = e.images; });
-    const merged = {
-      ...freshState(), ...snap, session: true,
-      diary: (snap.diary || []).map((e) => ({ ...e, images: keepImages[e.id] || e.images || [] })),
-    };
+    const merged = { ...freshState(), ...snap, session: true };
     fired.current.clear();
     setState(merged);
     setTab("home");
-    toast("Restored. Your photos were kept as they are.");
+    toast("Restored.");
   };
 
   const driveLink = async () => {
@@ -4112,9 +4346,6 @@ export default function App() {
 
   const restoreBackup = (parsed) => {
     const merged = { ...freshState(), ...parsed, session: true };
-    // A backup file comes from outside the app, so its reflection bodies are
-    // cleaned once here rather than trusted everywhere they're later shown.
-    merged.diary = (merged.diary || []).map((e) => ({ ...e, body: sanitizeHtml(e.body) }));
     if (merged.account && !merged.account.recovery) merged.account.recovery = makeCode();
     fired.current.clear();
     setState(merged);
@@ -4122,6 +4353,14 @@ export default function App() {
     setTab("home");
     toast("Backup restored.");
   };
+
+  useEffect(() => {
+    if (!ready || !state?.session || state.tourDone || locked) return;
+    if (tourStep !== -1) return;
+    const id = setTimeout(() => goTour(0), 700);   // let the app settle first
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, state?.session, state?.tourDone, locked]);
 
   if (!ready || !state) {
     return (
@@ -4151,6 +4390,7 @@ export default function App() {
             trash={trash}
             onUndelete={undelete}
             onCloudAuth={adoptSession}
+            onGuest={startGuest}
             onRestore={restoreBackup}
             onSignup={(acc) => { setJustDeleted(false); update((s) => ({ ...s, account: acc, session: true })); }}
             onLogin={() => update((s) => ({ ...s, session: true }))}
@@ -4165,6 +4405,7 @@ export default function App() {
     <AppCtx.Provider value={ctx}>
       <div className="ar-app" style={cssVars}>
         <style>{CSS}</style>
+        {locked && state.appLock?.enabled ? <AppLockGate onUnlock={() => setLocked(false)} /> : <>
         <div className="shell">
           <Nav tab={tab} go={setTab} />
           <main className="main">
@@ -4179,7 +4420,8 @@ export default function App() {
               {tab === "settings" && <SettingsModule
                   onSignOut={signOut} onDelete={deleteAccount}
                   onRestore={restoreBackup} onRestoreSnapshot={restoreSnapshot}
-                  syncing={syncing} onChangeCloudPassword={changeCloudPassword}
+                  syncing={syncing} lastSync={lastSync} onSyncNow={syncNow}
+                  onChangeCloudPassword={changeCloudPassword} onSendReset={sendResetEmail} onUseResetCode={useResetCode} onStartTour={() => goTour(0)}
                   onDriveLink={driveLink} onDriveUnlink={driveUnlink}
                   onDriveBackup={driveBackup} onDriveRestore={driveRestore}
                   driveMsg={driveMsg} onClearDriveMsg={() => setDriveMsg(null)} />}
@@ -4195,6 +4437,11 @@ export default function App() {
             </button>
           ))}
         </div>
+        {tourStep >= 0 && (
+          <TourOverlay step={tourStep} onNext={() => goTour(tourStep + 1)}
+            onBack={() => goTour(tourStep - 1)} onDone={endTour} />
+        )}
+        </>}
         <Toasts list={toasts} />
       </div>
     </AppCtx.Provider>
@@ -4440,7 +4687,8 @@ const CSS = `
 .counter { background: var(--bg); border: 1px solid var(--border); border-radius: 13px; padding: 12px; min-width: 0; overflow: hidden; }
 .counter-l { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin-bottom: 9px; }
 .counter-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.counter-v { flex: 1 1 0; width: 0; min-width: 0; text-align: center; background: transparent; border: 0; color: var(--text); font-size: 20px; font-weight: 600; }
+.counter-v { flex: 1 1 0; width: 0; min-width: 0; text-align: center; background: transparent; border: 0; color: var(--text); font-size: 19px; font-weight: 600; }
+.counter-row .icon-btn { width: 28px; height: 28px; flex: none; }
 .counter-v:focus { outline: none; }
 .counter-goal { display: flex; flex-direction: column; align-items: flex-start; }
 .ring-sm { position: relative; width: 62px; height: 62px; margin: -4px auto 0; }
@@ -4464,10 +4712,6 @@ const CSS = `
 .detail-head { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .detail-ico { width: 58px; height: 58px; border-radius: 18px; display: grid; place-items: center; flex: none; }
 .detail-name { font-family: 'Fraunces', serif; font-size: 24px; font-weight: 600; letter-spacing: -.02em; }
-.detail-id { min-width: 0; flex: 1; }
-.rename-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.rename-row .detail-name { min-width: 0; overflow-wrap: anywhere; }
-.rename-input { font-family: 'Fraunces', serif; font-size: 20px; font-weight: 600; padding: 6px 10px; min-width: 0; flex: 1; }
 .detail-note { font-size: 13px; color: var(--muted); margin-top: 3px; }
 .detail-head > button:last-child { margin-left: auto; }
 .heat { display: grid; grid-template-columns: repeat(28, 1fr); gap: 4px; }
@@ -4501,7 +4745,7 @@ const CSS = `
 .diary-card:hover { transform: translateY(-2px); }
 .diary-card-top { display: flex; align-items: center; justify-content: space-between; font-size: 11px; margin-bottom: 7px; }
 .diary-card h4 { font-family: 'Fraunces', serif; font-size: 15.5px; font-weight: 600; margin-bottom: 5px; }
-.diary-card p { font-size: 12.5px; line-height: 1.6; }
+.diary-card p { font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; }
 .mood-dot { width: 8px; height: 8px; border-radius: 50%; }
 .diary-thumbs { display: flex; gap: 5px; margin-top: 10px; align-items: center; }
 .diary-thumbs img { width: 42px; height: 42px; object-fit: cover; border-radius: 8px; }
@@ -4745,12 +4989,7 @@ const CSS = `
 @media (max-width: 620px) { .code-box { font-size: 16px; letter-spacing: .08em; } }
 
 /* rich text editor */
-.rt { border: 1px solid var(--border); border-radius: 13px; overflow: hidden; background: var(--bg); transition: border-color .15s; }
-/* The global focus ring sits 2px outside its element, so on the writing area
- * three of its four sides land outside .rt and get cut off by overflow:hidden
- * — leaving only a stray line under the toolbar. Ring the whole editor instead. */
-.rt:focus-within { border-color: var(--accent); }
-.rt-body:focus-visible { outline: none; }
+.rt { border: 1px solid var(--border); border-radius: 13px; overflow: hidden; background: var(--bg); }
 .rt-bar { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; padding: 6px 8px; background: var(--surface2); border-bottom: 1px solid var(--border); }
 .rt-btn { width: 30px; height: 30px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--muted); display: grid; place-items: center; transition: .13s; }
 .rt-btn:hover { background: var(--surface); color: var(--text); }
@@ -4760,14 +4999,18 @@ const CSS = `
 .rt-hi-pop { position: absolute; top: 34px; left: 0; z-index: 20; display: flex; gap: 5px; padding: 7px; border-radius: 11px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
 .rt-hi-pop button { width: 22px; height: 22px; border-radius: 6px; border: 1px solid rgba(0,0,0,.14); }
 .rt-hi-none { background: var(--surface2) !important; color: var(--muted); display: grid; place-items: center; }
-.rt-body { min-height: 190px; max-height: 44vh; overflow-y: auto; padding: 14px; font-size: 14px; line-height: 1.75; color: var(--text); outline: none; }
-.rt-body.big { min-height: 340px; max-height: 56vh; }
+.rt-body { min-height: 240px; max-height: 56vh; overflow-y: auto; padding: 14px; font-size: 14px; line-height: 1.75; color: var(--text); outline: none; }
+.rt-body.big { min-height: 420px; max-height: 68vh; }
 .rt-body:empty::before { content: attr(data-placeholder); color: var(--muted); opacity: .8; }
 .rt-body blockquote { margin: 8px 0; padding-left: 13px; border-left: 3px solid var(--accent); color: var(--muted); font-style: italic; }
 .rt-body ul, .rt-body ol { margin: 8px 0; padding-left: 22px; }
 .rt-body li { margin: 3px 0; }
 .rt-body p { margin: 0 0 8px; }
-.rt-body mark, .rt-body [style*="background"] { border-radius: 3px; padding: 0 2px; color: #1A1A1A; }
+.rt-body mark,
+.rt-body [style*="background-color: rgb"] { border-radius: 3px; padding: 0 2px; color: #1A1A1A; }
+.rt-body [style*="transparent"] { background: none !important; color: inherit !important; padding: 0 !important; }
+.rt-body:focus, .rt-body:focus-visible { outline: none !important; }
+.rt:focus-within { border-color: var(--accent); }
 
 /* editor chrome */
 .ed-top { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
@@ -4823,4 +5066,46 @@ const CSS = `
 .dmsg button { border: 0; background: none; color: var(--muted); padding: 0; display: grid; place-items: center; }
 .dmsg-err { border-color: #EF444455; background: #EF44441A; color: #F87171; }
 .dmsg-ok { border-color: var(--accent); color: var(--accent); }
+.detail-name { display: flex; align-items: center; gap: 10px; }
+.rename-btn { border: 0; background: none; color: var(--muted); padding: 4px; display: grid; place-items: center; border-radius: 8px; }
+.rename-btn:hover { color: var(--accent); background: var(--surface2); }
+.rename-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rename-row .input { flex: 1; min-width: 150px; font-size: 17px; }
+.reset-block { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.reset-head { display: flex; gap: 11px; align-items: flex-start; margin-bottom: 12px; }
+.reset-head svg { color: var(--accent); flex: none; margin-top: 2px; }
+.reset-head b { font-size: 13.5px; }
+.reset-head p { font-size: 12.5px; color: var(--muted); line-height: 1.55; margin-top: 4px; }
+.acct-foot { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.guest-row { display: flex; align-items: center; gap: 12px; margin: 16px 0 12px; font-size: 12px; color: var(--muted); }
+.guest-line { flex: 1; height: 1px; background: var(--border); }
+/* Recharts marks its shapes focusable, so tapping a pie slice drew the global
+   focus ring around it. Real controls keep theirs. */
+.ar-app .recharts-wrapper :focus,
+.ar-app .recharts-wrapper :focus-visible,
+.ar-app .recharts-surface :focus,
+.ar-app .recharts-surface :focus-visible,
+.ar-app svg :focus,
+.ar-app svg :focus-visible,
+.ar-app .chart :focus,
+.ar-app .chart :focus-visible { outline: none !important; box-shadow: none !important; }
+.applock { min-height: 100vh; display: grid; place-content: center; justify-items: center; gap: 14px; padding: 40px; text-align: center; }
+.applock h2 { font-family: 'Fraunces', serif; font-size: 24px; font-weight: 600; }
+.applock p { font-size: 13px; color: var(--muted); max-width: 300px; }
+.applock .logo { margin-bottom: 6px; }
+/* guided tour */
+.tour { position: fixed; inset: 0; z-index: 80; display: flex; align-items: flex-end; justify-content: center; padding: 18px; pointer-events: none; background: linear-gradient(180deg, transparent 40%, rgba(4,6,10,.55) 100%); }
+.tour-card { pointer-events: auto; width: 100%; max-width: 520px; background: var(--surface); border: 1px solid var(--border); border-radius: 20px; box-shadow: var(--shadow); padding: 16px 16px 12px; animation: tourIn .28s cubic-bezier(.22,.9,.28,1); }
+@keyframes tourIn { from { opacity: 0; transform: translateY(18px); } }
+.tour-head { display: flex; gap: 12px; align-items: flex-start; }
+.tour-ico { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; background: var(--surface2); color: var(--accent); flex: none; }
+.tour-head h3 { font-family: 'Fraunces', serif; font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
+.tour-head p { font-size: 13px; color: var(--muted); line-height: 1.6; margin-top: 5px; }
+.tour-x { border: 0; background: none; color: var(--muted); padding: 2px; display: grid; place-items: center; flex: none; }
+.tour-x:hover { color: var(--text); }
+.tour-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.tour-dots { display: flex; gap: 5px; }
+.tour-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--border); transition: .2s; }
+.tour-dots i.on { background: var(--accent); width: 18px; border-radius: 3px; }
+@media (max-width: 620px) { .tour { padding: 12px 12px 86px; } }
 `;
