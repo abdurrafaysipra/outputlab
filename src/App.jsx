@@ -17,6 +17,39 @@ import {
 } from "lucide-react";
 
 /* ------------------------------------------------------------------ *
+ * Storage shim (from main.jsx)
+ *
+ * Inside Claude, artifacts are handed a `window.storage` object. Nothing
+ * like that exists on the open web, so App.jsx would have no way to save
+ * anything. We provide the same four methods backed by localStorage.
+ * ------------------------------------------------------------------ */
+const PREFIX = "outputlab:";
+
+if (typeof window !== "undefined" && !window.storage) {
+  window.storage = {
+    async get(key) {
+      const value = localStorage.getItem(PREFIX + key);
+      if (value === null) throw new Error(`No value stored for "${key}"`);
+      return { key, value, shared: false };
+    },
+    async set(key, value) {
+      localStorage.setItem(PREFIX + key, value);
+      return { key, value, shared: false };
+    },
+    async delete(key) {
+      localStorage.removeItem(PREFIX + key);
+      return { key, deleted: true, shared: false };
+    },
+    async list(prefix = "") {
+      const keys = Object.keys(localStorage)
+        .filter((k) => k.startsWith(PREFIX + prefix))
+        .map((k) => k.slice(PREFIX.length));
+      return { keys, prefix, shared: false };
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ *
  *  AR — a self-development companion
  *  Salah & Quran · Habits & Sleep · Diary · Focus · Schedule
  * ------------------------------------------------------------------ */
@@ -261,7 +294,7 @@ function friendlyAuthError(e) {
   const m = String(e?.message || e || "");
   if (/invalid login|invalid_grant/i.test(m)) return "That email and password don't match an account.";
   if (/already registered|already been registered|User already/i.test(m))
-    return "Couldn't create that account. If it's already yours, sign in instead.";
+    return "An account with this email still exists in Auth. Sign in with your previous password, or enable the delete_own_account SQL function in Supabase.";
   if (/rate limit|too many/i.test(m))
     return "The server is limiting new sign-ups for a few minutes. Wait, then try again.";
   if (/signups? not allowed|signup is disabled/i.test(m))
@@ -386,15 +419,23 @@ function stateWeight(st) {
   return Object.keys(st.prayers || {}).length
     + Object.keys(st.quran || {}).length
     + (st.habits || []).length
+    + Object.keys(st.habitLogs || {}).length
     + Object.keys(st.sleep || {}).length
     + (st.diary || []).length
     + (st.study || []).length
     + (st.events || []).length;
 }
 
-async function cloudPush(token, userId, state) {
-  const payload = { ...state, session: false, drive: undefined, cachedFor: undefined };
-  await cloudCall("/rest/v1/app_state", {
+async function cloudPush(token, userId, state, emailHint) {
+  const email = (emailHint || state.account?.email || "").trim().toLowerCase();
+  const payload = {
+    ...state,
+    account: state.account ? { ...state.account, email } : state.account,
+    session: false,
+    drive: undefined,
+    cachedFor: undefined,
+  };
+  await cloudCall("/rest/v1/app_state?on_conflict=user_id", {
     method: "POST",
     headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
     body: JSON.stringify({ user_id: userId, data: payload, updated_at: new Date().toISOString() }),
@@ -545,20 +586,12 @@ const store = {
   },
 };
 
-/* ==================== GOOGLE DRIVE BACKUP (optional) ====================
- * The backup lands in the user's OWN Drive, in the hidden appDataFolder that
- * only this app can see. We never hold a copy, and no server is involved.
- * Everything here degrades quietly: if the plugin isn't installed, or the user
- * never signs in, the rest of the app carries on exactly as before.
- * ---------------------------------------------------------------------- */
+/* ==================== GOOGLE DRIVE BACKUP (optional) ==================== */
 
 const DRIVE_FILE = "outputlab-backup.json";
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3";
 
-// main.jsx imports the plugin and parks it here. The plugin only registers
-// itself with Capacitor when its JS module is imported — registering it in
-// MainActivity.java alone is not enough, which is easy to miss.
 const googleAuth = () => {
   if (typeof window === "undefined") return null;
   return window.__googleAuth || window.Capacitor?.Plugins?.GoogleAuth || null;
@@ -569,7 +602,6 @@ const isNative = () =>
 
 const driveAvailable = () => !!googleAuth();
 
-// A short, specific reason the button can't work — better than a dead button
 function driveBlockedReason() {
   if (typeof window === "undefined") return "Not available here.";
   if (!window.Capacitor) return "Drive backup works in the installed Android app, not in a browser.";
@@ -697,19 +729,16 @@ function useIsMobile(bp = 768) {
 
 /* ========================== UI PRIMITIVES ========================= */
 
-const LEAF_LONG = "M16 5.4c2.7 3.1 3.6 6.7 2.5 10-.5 1.5-1.4 2.8-2.5 3.9-1.1-1.1-2-2.4-2.5-3.9-1.1-3.3-.2-6.9 2.5-10Z";
-const LEAF_SHORT = "M16 8.8c2.2 2.5 2.9 5.4 2 8.1-.4 1.2-1.2 2.3-2 3.1-.8-.8-1.6-1.9-2-3.1-.9-2.7-.2-5.6 2-8.1Z";
+const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180"><rect width="180" height="180" rx="38" fill="#000000"/><g transform="translate(90 90) scale(0.68) translate(-90 -90)"><polygon points="53,34 70,42.5 70,146 53,137.5" fill="#FFFFFF"/><polygon points="71,82 90,82 90,45 127,90 90,135 90,98 71,98" fill="#FFFFFF"/></g></svg>`;
 
 function Mark({ size = 22 }) {
   return (
-    <svg viewBox="0 0 32 32" width={size} height={size} fill="none" aria-hidden="true" focusable="false">
-      <g fill="currentColor" opacity=".58">
-        <path d={LEAF_LONG} transform="rotate(-38 16 21)" />
-        <path d={LEAF_LONG} transform="rotate(38 16 21)" />
-        <path d={LEAF_SHORT} transform="rotate(-70 16 21)" />
-        <path d={LEAF_SHORT} transform="rotate(70 16 21)" />
+    <svg viewBox="0 0 180 180" width={size} height={size} fill="none" aria-hidden="true" focusable="false">
+      <rect width="180" height="180" fill="#000000" />
+      <g transform="translate(90 90) scale(0.68) translate(-90 -90)">
+        <polygon points="53,34 70,42.5 70,146 53,137.5" fill="#FFFFFF" />
+        <polygon points="71,82 90,82 90,45 127,90 90,135 90,98 71,98" fill="#FFFFFF" />
       </g>
-      <path d="M16 3.8 21.3 11.6h-3.2V27.2h-4.2V11.6h-3.2L16 3.8Z" fill="currentColor" />
     </svg>
   );
 }
@@ -837,8 +866,6 @@ function ThemeGrid({ themes, value, onChange, gradient }) {
 
 /* ---------------------------- charts ----------------------------- */
 
-// Recharts shows tooltips on hover, and a finger never hovers — so on touch
-// devices the same tooltips are triggered by a tap instead.
 const IS_TOUCH = typeof window !== "undefined" &&
   ("ontouchstart" in window || (navigator.maxTouchPoints || 0) > 0);
 const TIP_TRIGGER = IS_TOUCH ? "click" : "hover";
@@ -983,6 +1010,10 @@ function AuthScreen({ account, onSignup, onLogin, justDeleted, onRestore, trash,
 
       <div className="auth-form-wrap">
         <div className="auth-form">
+          <div className="auth-mob-brand">
+            <span className="logo sm"><Mark size={32} /></span>
+            <span className="nav-brand-t">{APP_NAME}</span>
+          </div>
           <div className="auth-tabs">
             <button className={mode === "login" ? "on" : ""} onClick={() => { setMode("login"); setErr(""); setNote(""); }}>Sign in</button>
             <button className={mode === "signup" ? "on" : ""} onClick={() => { setMode("signup"); setErr(""); setNote(""); }}>Create account</button>
@@ -1119,7 +1150,7 @@ function AppLockGate({ onUnlock }) {
 
   const attempt = (v) => {
     if (!pinMatches(state.appLock.pin, v)) { setErr("That code doesn't match."); setPin(""); return; }
-    if (pinIsLegacy(state.appLock.pin, v))          // quietly upgrade an old plain-text code
+    if (pinIsLegacy(state.appLock.pin, v))
       update((s) => ({ ...s, appLock: { ...s.appLock, pin: pinHash(v) } }));
     setPin("");
     onUnlock();
@@ -1127,6 +1158,7 @@ function AppLockGate({ onUnlock }) {
 
   return (
     <div className="applock">
+      <div className="logo"><Mark size={44} /></div>
       <h2>{APP_NAME} is locked</h2>
       <p>Enter your four-digit code to carry on.</p>
       <input className="pin-input mono" type="password" inputMode="numeric" maxLength={4} autoFocus
@@ -1174,7 +1206,7 @@ function Dashboard({ go }) {
 
   const balance = [
     { area: "Salah", v: prayerScore(t) },
-    { area: "Quran", v: clamp(Math.round((quranPagesDone(state.quran[t]) / ((state.quranGoal.amount || 1) * QURAN_IN_PAGES[state.quranGoal.unit])) * 100), 0, 100) },
+    { area: "Quran", v: clamp(Math.round(((state.quran[t]?.[state.quranGoal.unit] || 0) / (state.quranGoal.amount || 1)) * 100), 0, 100) },
     { area: "Habits", v: habitPct(t) },
     { area: "Focus", v: clamp(Math.round((studyMins(t) / (state.studyGoal || 60)) * 100), 0, 100) },
     { area: "Sleep", v: clamp(Math.round((sleepH(t) / (state.sleepGoal || 8)) * 100), 0, 100) },
@@ -1198,8 +1230,8 @@ function Dashboard({ go }) {
       <div className="dash-hero">
         <div className="dash-ring">
           <ResponsiveContainer width="100%" height="100%">
-            <RadialBarChart innerRadius="66%" outerRadius="100%" data={[{ v: overall, fill: theme.accent }]} startAngle={90} endAngle={90 - (overall / 100) * 360}>
-              <PolarAngleAxis type="number" domain={[0, 100]} tick={false} />
+            <RadialBarChart innerRadius="66%" outerRadius="100%" data={[{ v: overall, fill: theme.accent }]} startAngle={90} endAngle={-270}>
+              <PolarAngleAxis type="number" domain={[0, 100]} tick={false} tickLine={false} axisLine={false} />
               <RadialBar dataKey="v" cornerRadius={20} background={{ fill: theme.dark ? "rgba(255,255,255,.06)" : "rgba(0,0,0,.06)" }} />
             </RadialBarChart>
           </ResponsiveContainer>
@@ -1265,8 +1297,6 @@ function Dashboard({ go }) {
 
 /* ====================== MODULE 1 · SALAH & QURAN =================== */
 
-// A day keeps the streak only if all five were offered in jamaat or solo.
-// Any qaza or missed prayer ends it.
 function salahDayKept(rec) {
   if (!rec) return false;
   return PRAYERS.every((p) => rec[p.id] === "jamaat" || rec[p.id] === "solo");
@@ -1277,7 +1307,7 @@ function prayerScoreOf(rec) {
 }
 
 function SalahModule() {
-  const { state, update, theme, toast } = useApp();
+  const { state, update, theme } = useApp();
   const [date, setDate] = useState(today());
   const [view, setView] = useState("track");
   const ct = useChartTheme();
@@ -1305,7 +1335,6 @@ function SalahModule() {
 
   const streak = useMemo(() => {
     let n = 0, cur = today();
-    // today only counts once it's complete, so a day in progress doesn't end the run
     if (!salahDayKept(state.prayers[cur])) cur = addDays(cur, -1);
     while (salahDayKept(state.prayers[cur])) { n++; cur = addDays(cur, -1); }
     return n;
@@ -1368,42 +1397,22 @@ function SalahModule() {
         </div>
       </Card>
 
-      <div className="grid-2">
-        <Card>
-          <SectionTitle icon={BarChart3} title="How prayers were offered" sub="Last 14 days, five prayers per day" />
-          <ChartFrame height={230}>
-            <BarChart data={daily} margin={{ top: 6, right: 6, left: -22, bottom: 0 }}>
-              <CartesianGrid stroke={ct.grid} vertical={false} />
-              <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
-              <YAxis domain={[0, 5]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
-              <Legend wrapperStyle={{ fontSize: 11 }} />
-              {PRAYER_STATES.map((s, i) => (
-                <Bar key={s.id} dataKey={s.id} name={s.label} stackId="p" fill={s.color}
-                  radius={0} barSize={14} />
-              ))}
-            </BarChart>
-          </ChartFrame>
-        </Card>
-        <Card>
-          <SectionTitle icon={TrendingUp} title="Daily quality" sub="Jamaat counts fullest, qaza counts partly" />
-          <ChartFrame height={230}>
-            <AreaChart data={daily} margin={{ top: 6, right: 6, left: -22, bottom: 0 }}>
-              <defs>
-                <linearGradient id="salahGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={theme.accent} stopOpacity={0.55} />
-                  <stop offset="100%" stopColor={theme.accent} stopOpacity={0.02} />
-                </linearGradient>
-              </defs>
-              <CartesianGrid stroke={ct.grid} vertical={false} />
-              <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
-              <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Quality"]} />
-              <Area dataKey="score" stroke={theme.accent} strokeWidth={2.4} fill="url(#salahGrad)" />
-            </AreaChart>
-          </ChartFrame>
-        </Card>
-      </div>
+      <Card>
+        <SectionTitle icon={BarChart3} title="How prayers were offered" sub="Last 14 days, five prayers per day" />
+        <ChartFrame height={230}>
+          <BarChart data={daily} margin={{ top: 6, right: 6, left: -22, bottom: 0 }}>
+            <CartesianGrid stroke={ct.grid} vertical={false} />
+            <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
+            <YAxis domain={[0, 5]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
+            <Legend wrapperStyle={{ fontSize: 11 }} />
+            {PRAYER_STATES.map((s) => (
+              <Bar key={s.id} dataKey={s.id} name={s.label} stackId="p" fill={s.color}
+                radius={0} barSize={14} />
+            ))}
+          </BarChart>
+        </ChartFrame>
+      </Card>
 
       <QuranTracker date={date} onHistory={() => setView("quran")} />
     </div>
@@ -1431,7 +1440,7 @@ function SalahHistory({ onBack }) {
     return Object.values(map)
       .sort((a, b) => a.ws.localeCompare(b.ws))
       .slice(-12)
-      .map((w, i, arr) => ({
+      .map((w, i) => ({
         ...w,
         label: `W${i + 1}`,
         range: `${fmtShort(w.ws)} – ${fmtShort(addDays(w.ws, 6))}`,
@@ -1439,11 +1448,6 @@ function SalahHistory({ onBack }) {
         perDay: +(w.score / w.days / 4).toFixed(2),
       }));
   }, [state.prayers, dates.length]);
-
-  const totals = PRAYER_STATES.map((s) => ({
-    name: s.label, color: s.color,
-    value: dates.reduce((n, d) => n + PRAYERS.filter((p) => state.prayers[d][p.id] === s.id).length, 0),
-  })).filter((x) => x.value > 0);
 
   return (
     <div className="stack">
@@ -1501,49 +1505,27 @@ function SalahHistory({ onBack }) {
         )}
       </Card>
 
-      <div className="grid-2">
-        <Card>
-          <SectionTitle icon={BarChart3} title="Weekly progress" sub="Week 1 is the earliest week on record" />
-          <ChartFrame height={250}>
-            <ComposedChart data={weeks} margin={{ top: 6, right: 6, left: -20, bottom: 0 }}>
-              <CartesianGrid stroke={ct.grid} vertical={false} />
-              <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip}
-                labelFormatter={(l, p) => (p?.[0]?.payload ? `${l} · ${p[0].payload.range}` : l)}
-                formatter={(v, n) => [n === "Quality" ? `${v}%` : v, n]} />
-              <Legend wrapperStyle={{ fontSize: 11 }} />
-              <Bar dataKey="jamaat" name="Jamaat" fill={PSTATE.jamaat.color} radius={[4, 4, 0, 0]} barSize={18} />
-              <Line dataKey="pct" name="Quality" stroke={theme.accent2} strokeWidth={2.6} dot={{ r: 3 }} />
-            </ComposedChart>
-          </ChartFrame>
-        </Card>
-        <Card>
-          <SectionTitle icon={Activity} title="All-time split" sub="Every prayer you've recorded" />
-          {!totals.length ? <Empty icon={Activity} title="No split yet" body="Record a few prayers to see the breakdown." /> : (
-            <ChartFrame height={250}>
-              <PieChart>
-                <Pie data={totals} dataKey="value" nameKey="name" innerRadius="52%" outerRadius="80%" paddingAngle={3} stroke="none">
-                  {totals.map((t) => <Cell key={t.name} fill={t.color} />)}
-                </Pie>
-                <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
-                <Legend wrapperStyle={{ fontSize: 11 }} />
-              </PieChart>
-            </ChartFrame>
-          )}
-        </Card>
-      </div>
+      <Card>
+        <SectionTitle icon={BarChart3} title="Weekly progress" sub="Week 1 is the earliest week on record" />
+        <ChartFrame height={250}>
+          <ComposedChart data={weeks} margin={{ top: 6, right: 6, left: -20, bottom: 0 }}>
+            <CartesianGrid stroke={ct.grid} vertical={false} />
+            <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
+            <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip}
+              labelFormatter={(l, p) => (p?.[0]?.payload ? `${l} · ${p[0].payload.range}` : l)}
+              formatter={(v, n) => [n === "Quality" ? `${v}%` : v, n]} />
+            <Legend wrapperStyle={{ fontSize: 11 }} />
+            <Bar dataKey="jamaat" name="Jamaat" fill={PSTATE.jamaat.color} radius={[4, 4, 0, 0]} barSize={18} />
+            <Line dataKey="pct" name="Quality" stroke={theme.accent2} strokeWidth={2.6} dot={{ r: 3 }} />
+          </ComposedChart>
+        </ChartFrame>
+      </Card>
     </div>
   );
 }
 
-// The Quran is 604 pages / 30 juz / 540 ruku, so these convert cleanly.
-// Without this, counting in ruku left a pages-based goal sitting at 0%.
-const QURAN_IN_PAGES = { pages: 1, juz: 604 / 30, ruku: 604 / 540 };
-const quranPagesDone = (rec) =>
-  (rec?.pages || 0) * QURAN_IN_PAGES.pages +
-  (rec?.juz || 0) * QURAN_IN_PAGES.juz +
-  (rec?.ruku || 0) * QURAN_IN_PAGES.ruku;
+const DEFAULT_QURAN_GOALS = { pages: 4, ruku: 2, juz: 0.25 };
 
 const QURAN_UNITS = [
   { id: "pages", label: "Pages", step: 1 },
@@ -1555,6 +1537,8 @@ function QuranTracker({ date, onHistory }) {
   const { state, update, theme } = useApp();
   const ct = useChartTheme();
   const rec = state.quran[date] || { pages: 0, ruku: 0, juz: 0 };
+  const activeUnit = QURAN_UNITS.find((u) => u.id === state.quranGoal.unit) || QURAN_UNITS[0];
+  const unitColor = QURAN_COLORS[activeUnit.id] || theme.accent;
 
   const bump = (u, delta) =>
     update((s) => {
@@ -1565,60 +1549,69 @@ function QuranTracker({ date, onHistory }) {
       return { ...s, quran: q };
     });
 
-  const setGoal = (patch) => update((s) => ({ ...s, quranGoal: { ...s.quranGoal, ...patch } }));
+  const setGoalAmount = (amount) =>
+    update((s) => {
+      const curUnit = s.quranGoal.unit || "pages";
+      const byUnit = { ...DEFAULT_QURAN_GOALS, [curUnit]: s.quranGoal.amount, ...(s.quranGoal.byUnit || {}), [curUnit]: amount };
+      return { ...s, quranGoal: { ...s.quranGoal, amount, byUnit } };
+    });
+
+  const setGoalUnit = (nextUnit) =>
+    update((s) => {
+      const curUnit = s.quranGoal.unit || "pages";
+      const byUnit = { ...DEFAULT_QURAN_GOALS, [curUnit]: s.quranGoal.amount, ...(s.quranGoal.byUnit || {}) };
+      return { ...s, quranGoal: { unit: nextUnit, amount: byUnit[nextUnit] ?? DEFAULT_QURAN_GOALS[nextUnit], byUnit } };
+    });
 
   const days = lastDays(14);
   const data = days.map((d) => ({
     label: fmtShort(d),
-    pages: state.quran[d]?.pages || 0,
-    ruku: state.quran[d]?.ruku || 0,
-    juz: state.quran[d]?.juz || 0,
+    value: state.quran[d]?.[activeUnit.id] || 0,
   }));
-  // goal expressed in pages, so pages, ruku and juz all move the ring
-  const goalPages = (state.quranGoal.amount || 1) * QURAN_IN_PAGES[state.quranGoal.unit];
-  const goalPct = clamp(Math.round((quranPagesDone(rec) / goalPages) * 100), 0, 100);
-  const total = Object.values(state.quran).reduce((a, b) => ({
-    pages: a.pages + (b.pages || 0), ruku: a.ruku + (b.ruku || 0), juz: +(a.juz + (b.juz || 0)).toFixed(2),
-  }), { pages: 0, ruku: 0, juz: 0 });
+  const goalAmt = state.quranGoal.amount || 1;
+  const goalPct = clamp(Math.round(((rec[activeUnit.id] || 0) / goalAmt) * 100), 0, 100);
+  const totalUnit = +Object.values(state.quran)
+    .reduce((sum, b) => sum + (b?.[activeUnit.id] || 0), 0)
+    .toFixed(2);
 
   return (
     <>
       <Card>
-        <SectionTitle icon={BookOpen} title="Quran recitation" sub={`Recorded for ${fmtShort(date)} — count in ruku, pages, or juz.`}
+        <SectionTitle icon={BookOpen} title="Quran recitation" sub={`Recorded for ${fmtShort(date)} — ${activeUnit.label.toLowerCase()} dashboard.`}
           right={
             <div className="row-gap">
               <span className="pill">Daily goal</span>
-              <input className="input input-xs mono" type="number" min="0" step="0.25" value={state.quranGoal.amount}
-                onChange={(e) => setGoal({ amount: Math.max(0, +e.target.value) })} />
-              <select className="input input-xs" value={state.quranGoal.unit} onChange={(e) => setGoal({ unit: e.target.value })}>
+              <input className="input input-xs mono" type="number" min="0" step={activeUnit.step} value={state.quranGoal.amount}
+                onChange={(e) => setGoalAmount(Math.max(0, +e.target.value))} />
+              <select className="input input-xs" value={activeUnit.id} onChange={(e) => setGoalUnit(e.target.value)}>
                 {QURAN_UNITS.map((u) => <option key={u.id} value={u.id}>{u.label}</option>)}
               </select>
               <Btn variant="soft" size="sm" icon={History} onClick={onHistory}>View all history</Btn>
             </div>
           } />
 
-        <div className="quran-grid">
-          {QURAN_UNITS.map((u) => (
-            <div className="counter" key={u.id}>
-              <div className="counter-l">{u.label}</div>
-              <div className="counter-row">
-                <IconBtn icon={Minus} label={`Remove ${u.label}`} onClick={() => bump(u.id, -u.step)} />
-                <input className="counter-v mono" type="number" min="0" step={u.step} value={rec[u.id] || 0}
-                  onChange={(e) => update((s) => {
-                    const cur = { pages: 0, ruku: 0, juz: 0, ...(s.quran[date] || {}) };
-                    cur[u.id] = Math.max(0, +e.target.value || 0);
-                    return { ...s, quran: { ...s.quran, [date]: cur } };
-                  })} />
-                <IconBtn icon={Plus} label={`Add ${u.label}`} onClick={() => bump(u.id, u.step)} />
-              </div>
+        <div className="quran-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+          <div className="counter">
+            <div className="counter-l">{activeUnit.label}</div>
+            <div className="counter-row">
+              <IconBtn icon={Minus} label={`Remove ${activeUnit.label}`} onClick={() => bump(activeUnit.id, -activeUnit.step)} />
+              <input className="counter-v mono" type="number" min="0" step={activeUnit.step} value={rec[activeUnit.id] || 0}
+                onChange={(e) => update((s) => {
+                  const cur = { pages: 0, ruku: 0, juz: 0, ...(s.quran[date] || {}) };
+                  cur[activeUnit.id] = Math.max(0, +e.target.value || 0);
+                  const q = { ...s.quran };
+                  if (cur.pages || cur.ruku || cur.juz) q[date] = cur; else delete q[date];
+                  return { ...s, quran: q };
+                })} />
+              <IconBtn icon={Plus} label={`Add ${activeUnit.label}`} onClick={() => bump(activeUnit.id, activeUnit.step)} />
             </div>
-          ))}
+          </div>
           <div className="counter counter-goal">
             <div className="counter-l">Goal today</div>
             <div className="ring-sm">
               <ResponsiveContainer width="100%" height="100%">
-                <RadialBarChart innerRadius="64%" outerRadius="100%" data={[{ v: goalPct, fill: theme.accent2 }]} startAngle={90} endAngle={90 - (goalPct / 100) * 360}>
-                  <PolarAngleAxis type="number" domain={[0, 100]} tick={false} />
+                <RadialBarChart innerRadius="64%" outerRadius="100%" data={[{ v: goalPct, fill: theme.accent2 }]} startAngle={90} endAngle={-270}>
+                  <PolarAngleAxis type="number" domain={[0, 100]} tick={false} tickLine={false} axisLine={false} />
                   <RadialBar dataKey="v" cornerRadius={14} background={{ fill: theme.dark ? "rgba(255,255,255,.06)" : "rgba(0,0,0,.06)" }} />
                 </RadialBarChart>
               </ResponsiveContainer>
@@ -1628,25 +1621,20 @@ function QuranTracker({ date, onHistory }) {
         </div>
 
         <div className="totals-row mono">
-          <span>All time: {total.pages} pages</span><i />
-          <span>{total.ruku} ruku</span><i />
-          <span>{total.juz} juz</span>
+          <span>All time: {totalUnit} {activeUnit.label.toLowerCase()}</span>
         </div>
       </Card>
 
       <Card>
-        <SectionTitle icon={TrendingUp} title="Recitation progress" sub="Last 14 days — pages and ruku on the left, juz on the right" />
+        <SectionTitle icon={TrendingUp} title="Recitation progress" sub={`Last 14 days — ${activeUnit.label.toLowerCase()} recited`} />
         <ChartFrame height={230}>
-          <LineChart data={data} margin={{ top: 6, right: 2, left: -22, bottom: 0 }}>
+          <LineChart data={data} margin={{ top: 6, right: 6, left: -22, bottom: 0 }}>
             <CartesianGrid stroke={ct.grid} vertical={false} />
             <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
-            <YAxis yAxisId="l" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <YAxis yAxisId="r" orientation="right" width={34} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
+            <YAxis tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
             <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
             <Legend wrapperStyle={{ fontSize: 11 }} />
-            <Line yAxisId="l" type="monotone" dataKey="pages" name="Pages" stroke={QURAN_COLORS.pages} strokeWidth={2.6} dot={{ r: 2.5 }} activeDot={{ r: 5 }} />
-            <Line yAxisId="l" type="monotone" dataKey="ruku" name="Ruku" stroke={QURAN_COLORS.ruku} strokeWidth={2.6} dot={{ r: 2.5 }} activeDot={{ r: 5 }} />
-            <Line yAxisId="r" type="monotone" dataKey="juz" name="Juz" stroke={QURAN_COLORS.juz} strokeWidth={2.6} dot={{ r: 2.5 }} activeDot={{ r: 5 }} />
+            <Line type="monotone" dataKey="value" name={activeUnit.label} stroke={unitColor} strokeWidth={2.6} dot={{ r: 2.5 }} activeDot={{ r: 5 }} />
           </LineChart>
         </ChartFrame>
       </Card>
@@ -1655,98 +1643,88 @@ function QuranTracker({ date, onHistory }) {
 }
 
 function QuranHistory({ onBack }) {
-  const { state, theme } = useApp();
+  const { state, update, theme } = useApp();
   const ct = useChartTheme();
+  const activeUnit = QURAN_UNITS.find((u) => u.id === state.quranGoal.unit) || QURAN_UNITS[0];
+  const unitColor = QURAN_COLORS[activeUnit.id] || theme.accent;
+
+  const setGoalUnit = (nextUnit) =>
+    update((s) => {
+      const curUnit = s.quranGoal.unit || "pages";
+      const byUnit = { ...DEFAULT_QURAN_GOALS, [curUnit]: s.quranGoal.amount, ...(s.quranGoal.byUnit || {}) };
+      return { ...s, quranGoal: { unit: nextUnit, amount: byUnit[nextUnit] ?? DEFAULT_QURAN_GOALS[nextUnit], byUnit } };
+    });
+
   const dates = Object.keys(state.quran).filter((d) => {
-    const r = state.quran[d]; return r && (r.pages || r.ruku || r.juz);
+    const r = state.quran[d]; return r && (r[activeUnit.id] || 0) > 0;
   }).sort((a, b) => b.localeCompare(a));
 
   const weeks = useMemo(() => {
     const map = {};
     [...dates].sort().forEach((d) => {
       const ws = weekStart(d);
-      map[ws] = map[ws] || { ws, pages: 0, ruku: 0, juz: 0, days: 0 };
+      map[ws] = map[ws] || { ws, value: 0, days: 0 };
       const r = state.quran[d];
-      map[ws].pages += r.pages || 0;
-      map[ws].ruku += r.ruku || 0;
-      map[ws].juz = +(map[ws].juz + (r.juz || 0)).toFixed(2);
+      map[ws].value = +(map[ws].value + (r[activeUnit.id] || 0)).toFixed(2);
       map[ws].days++;
     });
     return Object.values(map).sort((a, b) => a.ws.localeCompare(b.ws)).slice(-12)
       .map((w, i) => ({ ...w, label: `W${i + 1}`, range: `${fmtShort(w.ws)} – ${fmtShort(addDays(w.ws, 6))}` }));
-  }, [state.quran, dates.length]);
+  }, [state.quran, dates.length, activeUnit.id]);
 
-  const total = dates.reduce((a, d) => {
-    const r = state.quran[d];
-    return { pages: a.pages + (r.pages || 0), ruku: a.ruku + (r.ruku || 0), juz: +(a.juz + (r.juz || 0)).toFixed(2) };
-  }, { pages: 0, ruku: 0, juz: 0 });
+  const totalUnit = +dates.reduce((sum, d) => sum + (state.quran[d]?.[activeUnit.id] || 0), 0).toFixed(2);
+  const goalAmt = state.quranGoal.amount || 1;
 
   return (
     <div className="stack">
-      <Btn variant="soft" size="sm" icon={ArrowLeft} onClick={onBack}>Back to tracker</Btn>
+      <div className="row-between">
+        <Btn variant="soft" size="sm" icon={ArrowLeft} onClick={onBack}>Back to tracker</Btn>
+        <div className="seg seg-sm">
+          {QURAN_UNITS.map((u) => (
+            <button key={u.id} className={`seg-btn ${activeUnit.id === u.id ? "on" : ""}`}
+              style={activeUnit.id === u.id ? { background: QURAN_COLORS[u.id], borderColor: QURAN_COLORS[u.id], color: "var(--onAccent)" } : undefined}
+              onClick={() => setGoalUnit(u.id)}>{u.label}</button>
+          ))}
+        </div>
+      </div>
 
-      <div className="grid-4">
-        <Card><Stat icon={BookOpen} label="Total pages" value={total.pages} tone={QURAN_COLORS.pages} /></Card>
-        <Card><Stat icon={BookOpen} label="Total ruku" value={total.ruku} tone={QURAN_COLORS.ruku} /></Card>
-        <Card><Stat icon={BookOpen} label="Total juz" value={total.juz} tone={QURAN_COLORS.juz} /></Card>
+      <div className="grid-2">
+        <Card><Stat icon={BookOpen} label={`Total ${activeUnit.label.toLowerCase()}`} value={totalUnit} tone={unitColor} /></Card>
         <Card><Stat icon={CalendarDays} label="Days recited" value={dates.length} tone={theme.accent} /></Card>
       </div>
 
       <Card>
-        <SectionTitle icon={LayoutGrid} title="Last 16 weeks" sub="Each square is a day. Colour deepens with how much you read." />
-        <Heatmap weeks={16}
-          colorOf={(d) => {
-            const r = state.quran[d];
-            if (!r) return null;
-            const unit = state.quranGoal.unit, goal = state.quranGoal.amount || 1;
-            const v = r[unit] || 0;
-            if (!v) return null;
-            const p = clamp(v / goal, 0.18, 1);
-            return `${QURAN_COLORS.pages}${Math.round(45 + p * 210).toString(16).padStart(2, "0")}`;
-          }}
-          labelOf={(d) => {
-            const r = state.quran[d];
-            return r ? `${fmtShort(d)} — ${r.pages || 0}p · ${r.ruku || 0}r · ${r.juz || 0}j` : `${fmtShort(d)} — nothing recorded`;
-          }} />
-      </Card>
-
-      <Card>
-        <SectionTitle icon={TrendingUp} title="Weekly progress" sub="Week 1 is the earliest week on record" />
+        <SectionTitle icon={TrendingUp} title="Weekly progress" sub={`Week 1 is the earliest week on record (${activeUnit.label.toLowerCase()})`} />
         <ChartFrame height={250}>
-          <LineChart data={weeks} margin={{ top: 6, right: 2, left: -20, bottom: 0 }}>
+          <LineChart data={weeks} margin={{ top: 6, right: 6, left: -20, bottom: 0 }}>
             <CartesianGrid stroke={ct.grid} vertical={false} />
             <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <YAxis yAxisId="l" tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <YAxis yAxisId="r" orientation="right" width={34} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
+            <YAxis tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
             <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} labelFormatter={(l, pl) => (pl?.[0]?.payload ? `${l} · ${pl[0].payload.range}` : l)} />
             <Legend wrapperStyle={{ fontSize: 11 }} />
-            <Line yAxisId="l" type="monotone" dataKey="pages" name="Pages" stroke={QURAN_COLORS.pages} strokeWidth={2.6} dot={{ r: 3 }} />
-            <Line yAxisId="l" type="monotone" dataKey="ruku" name="Ruku" stroke={QURAN_COLORS.ruku} strokeWidth={2.6} dot={{ r: 3 }} />
-            <Line yAxisId="r" type="monotone" dataKey="juz" name="Juz" stroke={QURAN_COLORS.juz} strokeWidth={2.6} dot={{ r: 3 }} />
+            <Line type="monotone" dataKey="value" name={activeUnit.label} stroke={unitColor} strokeWidth={2.6} dot={{ r: 3 }} />
           </LineChart>
         </ChartFrame>
       </Card>
 
       <Card>
-        <SectionTitle icon={History} title="Every day recorded" sub={`${dates.length} day${dates.length === 1 ? "" : "s"} with recitation`} />
+        <SectionTitle icon={History} title="Every day recorded" sub={`${dates.length} day${dates.length === 1 ? "" : "s"} with ${activeUnit.label.toLowerCase()} recited`} />
         {!dates.length ? (
-          <Empty icon={BookOpen} title="Nothing recorded yet" body="Count a few pages on the tracker and they'll be listed here." />
+          <Empty icon={BookOpen} title="Nothing recorded yet" body={`Count a few ${activeUnit.label.toLowerCase()} on the tracker and they'll be listed here.`} />
         ) : (
           <div className="table-wrap">
             <table className="table">
-              <thead><tr><th>Date</th><th>Pages</th><th>Ruku</th><th>Juz</th><th>Against goal</th></tr></thead>
+              <thead><tr><th>Date</th><th>{activeUnit.label}</th><th>Against goal</th></tr></thead>
               <tbody>
                 {dates.map((d) => {
                   const r = state.quran[d];
-                  const pct = clamp(Math.round(((r[state.quranGoal.unit] || 0) / (state.quranGoal.amount || 1)) * 100), 0, 100);
+                  const pct = clamp(Math.round(((r[activeUnit.id] || 0) / goalAmt) * 100), 0, 100);
                   return (
                     <tr key={d}>
                       <td className="mono nowrap">{fmtShort(d)} <span className="dim">{DOW[parseISO(d).getDay()]}</span></td>
-                      <td className="mono">{r.pages || 0}</td>
-                      <td className="mono">{r.ruku || 0}</td>
-                      <td className="mono">{r.juz || 0}</td>
+                      <td className="mono">{r[activeUnit.id] || 0}</td>
                       <td>
-                        <div className="mini-bar"><i style={{ width: `${pct}%`, background: pct >= 100 ? PSTATE.jamaat.color : QURAN_COLORS.pages }} /></div>
+                        <div className="mini-bar"><i style={{ width: `${pct}%`, background: pct >= 100 ? PSTATE.jamaat.color : unitColor }} /></div>
                         <span className="mono dim">{pct}%</span>
                       </td>
                     </tr>
@@ -1763,9 +1741,6 @@ function QuranHistory({ onBack }) {
 
 /* ====================== MODULE 2 · HABITS & SLEEP ================== */
 
-// A habit belongs to a day if it existed by then, or if it was ticked on that
-// day. Without the second half, back-filling an older date changes nothing —
-// the habit "didn't exist yet", so the charts ignored the tick.
 const habitsOnDay = (habits, habitLogs, d) =>
   habits.filter((h) => h.created <= d || habitLogs?.[h.id]?.[d]);
 
@@ -1819,12 +1794,6 @@ function HabitsModule() {
     const done = pool.filter((h) => state.habitLogs[h.id]?.[d]).length;
     return { label: fmtShort(d), pct: pool.length ? Math.round((done / pool.length) * 100) : 0, done };
   });
-
-  const perHabit = live.map((h) => ({
-    name: h.name.length > 14 ? h.name.slice(0, 13) + "…" : h.name,
-    color: h.color,
-    days: lastDays(30).filter((d) => state.habitLogs[h.id]?.[d]).length,
-  }));
 
   if (detail) {
     const h = state.habits.find((x) => x.id === detail);
@@ -1881,59 +1850,23 @@ function HabitsModule() {
         )}
       </Card>
 
-      <div className="grid-2">
-        <Card>
-          <SectionTitle icon={TrendingUp} title="Completion trend" sub="Share of habits ticked, last 21 days" />
-          <ChartFrame height={230}>
-            <AreaChart data={trend} margin={{ top: 6, right: 6, left: -22, bottom: 0 }}>
-              <defs>
-                <linearGradient id="habGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={theme.accent2} stopOpacity={0.5} />
-                  <stop offset="100%" stopColor={theme.accent2} stopOpacity={0.02} />
-                </linearGradient>
-              </defs>
-              <CartesianGrid stroke={ct.grid} vertical={false} />
-              <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={2} />
-              <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Completed"]} />
-              <Area dataKey="pct" stroke={theme.accent2} strokeWidth={2.4} fill="url(#habGrad)" type="monotone" />
-            </AreaChart>
-          </ChartFrame>
-        </Card>
-        <Card>
-          <SectionTitle icon={BarChart3} title="Days kept" sub="Per habit, last 30 days" />
-          {!perHabit.length ? <Empty icon={BarChart3} title="Nothing to compare yet" body="Add a habit and tick it for a few days." /> : (
-            <ChartFrame height={Math.max(230, perHabit.length * 42 + 40)}>
-              <BarChart data={perHabit} layout="vertical" margin={{ top: 6, right: 12, left: 8, bottom: 0 }}>
-                <CartesianGrid stroke={ct.grid} horizontal={false} />
-                <XAxis type="number" domain={[0, 30]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-                <YAxis type="category" dataKey="name" width={104} interval={0} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-                <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v} days`, "Kept"]} cursor={{ fill: ct.grid }} />
-                <Bar dataKey="days" radius={[0, 6, 6, 0]} barSize={16}>
-                  {perHabit.map((p, i) => <Cell key={i} fill={p.color} />)}
-                </Bar>
-              </BarChart>
-            </ChartFrame>
-          )}
-        </Card>
-      </div>
-
       <Card>
-        <SectionTitle icon={LayoutGrid} title="Last 16 weeks" sub="Each square is a day. Colour deepens as more habits are kept." />
-        <Heatmap weeks={16}
-          colorOf={(d) => {
-            const pool = habitsOnDay(live, state.habitLogs, d);
-            if (!pool.length) return null;
-            const done = pool.filter((h) => state.habitLogs[h.id]?.[d]).length;
-            if (!done) return null;
-            const p = done / pool.length;
-            return `${theme.accent}${Math.round(50 + p * 205).toString(16).padStart(2, "0")}`;
-          }}
-          labelOf={(d) => {
-            const pool = habitsOnDay(live, state.habitLogs, d);
-            const done = pool.filter((h) => state.habitLogs[h.id]?.[d]).length;
-            return `${fmtShort(d)} — ${done}/${pool.length} kept`;
-          }} />
+        <SectionTitle icon={TrendingUp} title="Completion trend" sub="Share of habits ticked, last 21 days" />
+        <ChartFrame height={230}>
+          <AreaChart data={trend} margin={{ top: 6, right: 6, left: -22, bottom: 0 }}>
+            <defs>
+              <linearGradient id="habGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={theme.accent2} stopOpacity={0.5} />
+                <stop offset="100%" stopColor={theme.accent2} stopOpacity={0.02} />
+              </linearGradient>
+            </defs>
+            <CartesianGrid stroke={ct.grid} vertical={false} />
+            <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={2} />
+            <YAxis domain={[0, 100]} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v}%`, "Completed"]} />
+            <Area dataKey="pct" stroke={theme.accent2} strokeWidth={2.4} fill="url(#habGrad)" type="monotone" />
+          </AreaChart>
+        </ChartFrame>
       </Card>
 
       <SleepTracker />
@@ -1987,9 +1920,13 @@ function HabitDetail({ habit, onBack, onToggle, onDelete, onRename }) {
 
   const cur = streakFor(logs);
   const best = bestStreak(logs);
-  const totalDone = Object.keys(logs).filter((d) => logs[d]).length;
-  const since = Math.max(1, dayDiff(t, habit.created) + 1);
-  const rate = Math.round((totalDone / since) * 100);
+  const loggedDays = Object.keys(logs).filter((d) => logs[d] && d <= t).sort();
+  const totalDone = loggedDays.length;
+  const startDay = loggedDays.length && loggedDays[0] < habit.created
+    ? loggedDays[0]
+    : (habit.created <= t ? habit.created : t);
+  const since = Math.max(1, dayDiff(t, startDay) + 1);
+  const rate = clamp(Math.round((totalDone / since) * 100), 0, 100);
 
   const last30 = lastDays(30).map((d) => ({ label: fmtShort(d), v: logs[d] ? 1 : 0, d }));
   const weekly = useMemo(() => {
@@ -2004,10 +1941,8 @@ function HabitDetail({ habit, onBack, onToggle, onDelete, onRename }) {
 
   const dowData = DOW.map((name, i) => {
     const all = lastDays(56).filter((d) => parseISO(d).getDay() === i);
-    return { name: name.slice(0, 2), pct: all.length ? Math.round((all.filter((d) => logs[d]).length / all.length) * 100) : 0 };
+    return { name: name.slice(0, 2), pct: all.length ? Math.round((all.filter((d) => logs[d]).length / all.length) * 0 ? 0 : (all.filter((d) => logs[d]).length / all.length) * 100) : 0 };
   });
-
-  const grid = lastDays(84);
 
   return (
     <div className="stack">
@@ -2050,17 +1985,6 @@ function HabitDetail({ habit, onBack, onToggle, onDelete, onRename }) {
           <div className="stat-box"><Stat icon={Trophy} label="Best streak" value={best} unit="d" tone="#FBBF24" /></div>
           <div className="stat-box"><Stat icon={CheckCircle2} label="Days kept" value={totalDone} tone={habit.color} /></div>
           <div className="stat-box"><Stat icon={Target} label="Keep rate" value={rate} unit="%" tone={theme.accent} /></div>
-        </div>
-      </Card>
-
-      <Card>
-        <SectionTitle icon={LayoutGrid} title="Twelve weeks" sub="Tap any square to correct a day" />
-        <div className="heat">
-          {grid.map((d) => (
-            <button key={d} className={`heat-c ${logs[d] ? "on" : ""}`} title={`${fmtShort(d)} — ${logs[d] ? "kept" : "missed"}`}
-              style={logs[d] ? { background: habit.color } : undefined}
-              onClick={() => onToggle(habit.id, d)} />
-          ))}
         </div>
       </Card>
 
@@ -2275,71 +2199,26 @@ function SleepTracker() {
           </ComposedChart>
         </ChartFrame>
       </Card>
-
-      <Card>
-        <SectionTitle icon={LayoutGrid} title="Last 16 weeks" sub="Each square is a night. Colour shows how it compared to your goal." />
-        <Heatmap weeks={16}
-          colorOf={(d) => {
-            const mins = sleepMins(state.sleep, d);
-            if (!mins) return null;
-            const h = mins / 60, goal = state.sleepGoal || 8;
-            return h >= goal ? PSTATE.jamaat.color : h >= goal - 1.5 ? theme.accent : "#F97316";
-          }}
-          labelOf={(d) => {
-            const list = sleepList(state.sleep, d);
-            if (!list.length) return `${fmtShort(d)} — not recorded`;
-            return `${fmtShort(d)} — ${hoursLabel(sleepMins(state.sleep, d))}${list.length > 1 ? ` over ${list.length} stretches` : ""}`;
-          }}
-          onCell={(d) => { setDate(d); setEditingId(null); }} />
-      </Card>
     </>
   );
 }
 
 /* ========================= MODULE 3 · DIARY ======================= */
 
-const WRITING_PROMPTS = [
-  "What are you avoiding, and what's the first small step?",
-  "What went better than you expected today?",
-  "Who did you appreciate, and did you tell them?",
-  "What drained you, and was it worth it?",
-  "What would you do differently if today repeated?",
-  "What are you carrying that isn't yours to carry?",
-  "Where did you notice yourself being kind?",
-  "What's one thing you learned, however small?",
-  "What are you looking forward to tomorrow?",
-  "What did your body need today that you gave it — or didn't?",
-  "Where did the day surprise you?",
-  "What's taking up the most room in your head right now?",
-  "What did you say no to, and how did it feel?",
-  "What small thing brought you comfort?",
-  "If today had a title, what would it be?",
-];
-const promptFor = (dateStr) => {
-  // deterministic, so the prompt is stable through a session but changes daily
-  const n = dateStr.split("-").reduce((a, b) => a + Number(b), 0);
-  return WRITING_PROMPTS[n % WRITING_PROMPTS.length];
-};
-
 const HIGHLIGHTS = ["#FDE68A", "#BBF7D0", "#BFDBFE", "#FBCFE8", "#DDD6FE", "#FED7AA"];
 
-// entries used to be plain text; anything without a tag is treated as such
 const toHtml = (v) => {
   if (!v) return "";
   if (/<[a-z][\s\S]*>/i.test(v)) return v;
   return v.split("\n").map((l) => l || "<br>").join("<br>");
 };
-// Chrome litters contentEditable with transparent-background spans; they make
-// text look wrong and serve no purpose, so drop them on the way out.
-// Diary bodies are HTML written back with innerHTML, so a hostile backup file
-// could otherwise smuggle in a script. Keep the formatting tags, drop the rest.
+
 const SAFE_TAGS = /^(P|BR|DIV|SPAN|B|STRONG|I|EM|U|S|STRIKE|UL|OL|LI|BLOCKQUOTE|MARK|FONT)$/;
 function sanitizeHtml(v) {
   if (!v) return "";
   if (typeof document === "undefined") return String(v).replace(/<[^>]*>/g, "");
   const d = document.createElement("div");
   d.innerHTML = v;
-  // these carry no readable content worth keeping — remove them outright
   d.querySelectorAll("script,style,iframe,object,embed,link,meta").forEach((el) => el.remove());
   d.querySelectorAll("*").forEach((el) => {
     if (!SAFE_TAGS.test(el.tagName)) { el.replaceWith(...el.childNodes); return; }
@@ -2361,35 +2240,11 @@ const stripHtml = (v) => {
   return (d.textContent || "").replace(/\s+/g, " ").trim();
 };
 
-async function shrinkImage(file, max = 820, quality = 0.62) {
-  const dataUrl = await new Promise((res, rej) => {
-    const r = new FileReader();
-    r.onload = () => res(r.result);
-    r.onerror = () => rej(new Error("read"));
-    r.readAsDataURL(file);
-  });
-  return new Promise((res) => {
-    const img = new Image();
-    img.onload = () => {
-      const scale = Math.min(1, max / Math.max(img.width, img.height));
-      const c = document.createElement("canvas");
-      c.width = Math.round(img.width * scale);
-      c.height = Math.round(img.height * scale);
-      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-      res(c.toDataURL("image/jpeg", quality));
-    };
-    img.onerror = () => res(dataUrl);
-    img.src = dataUrl;
-  });
-}
-
 function RichEditor({ initialHtml, onChange, placeholder, dt, big }) {
   const ref = useRef(null);
   const [active, setActive] = useState({});
   const [showHi, setShowHi] = useState(false);
 
-  // set once on mount only — writing to innerHTML on every render would
-  // collapse the caret to the start of the box on every keystroke
   useEffect(() => {
     if (ref.current && ref.current.innerHTML !== (initialHtml || "")) {
       ref.current.innerHTML = sanitizeHtml(initialHtml || "");
@@ -2482,7 +2337,7 @@ function RichEditor({ initialHtml, onChange, placeholder, dt, big }) {
 }
 
 function DiaryModule() {
-  const { state, update, theme, toast } = useApp();
+  const { state, update, toast } = useApp();
   const ct = useChartTheme();
   const dt = DIARY_THEMES.find((x) => x.id === state.diaryTheme) || DIARY_THEMES[0];
   const [unlocked, setUnlocked] = useState(!state.diaryLock.enabled);
@@ -2494,8 +2349,7 @@ function DiaryModule() {
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
-  const fileRef = useRef(null);
-  const bodyRef = useRef(null); // held outside state so typing never re-renders the editor
+  const bodyRef = useRef(null);
 
   useEffect(() => { if (!state.diaryLock.enabled) setUnlocked(true); }, [state.diaryLock.enabled]);
 
@@ -2515,8 +2369,6 @@ function DiaryModule() {
     state.diary.forEach((e) => { (byDate[e.date] = byDate[e.date] || []).push(e.mood); });
     return lastDays(30).map((d) => ({ label: fmtShort(d), mood: byDate[d] ? +avg(byDate[d]).toFixed(2) : null }));
   }, [state.diary]);
-
-  const moodSplit = MOODS.map((m) => ({ name: m.label, color: m.color, value: state.diary.filter((e) => e.mood === m.v).length })).filter((x) => x.value);
 
   const blank = () => ({ id: null, date: today(), title: "", body: "", mood: 3, tags: [], gratitude: ["", "", ""] });
 
@@ -2611,21 +2463,6 @@ function DiaryModule() {
                       <Heart size={11} /> {(e.gratitude || []).filter((g) => g && g.trim()).length} good thing{(e.gratitude || []).filter((g) => g && g.trim()).length === 1 ? "" : "s"}
                     </span>
                   )}
-                  {!!(e.tags || []).length && (
-                    <div className="card-tags">
-                      {(e.tags || []).slice(0, 3).map((t) => (
-                        <span key={t} className="ctag" style={{ borderColor: dt.line, color: dt.sub }}>#{t}</span>
-                      ))}
-                      {(e.tags || []).length > 3 && (
-                        <span className="ctag" style={{ borderColor: dt.line, color: dt.sub }}>+{e.tags.length - 3}</span>
-                      )}
-                    </div>
-                  )}
-                  {!!(e.gratitude || []).filter((g) => g && g.trim()).length && (
-                    <span className="card-grat" style={{ color: dt.sub }}>
-                      <Heart size={11} /> {(e.gratitude || []).filter((g) => g && g.trim()).length} good thing{(e.gratitude || []).filter((g) => g && g.trim()).length === 1 ? "" : "s"}
-                    </span>
-                  )}
                   <span className="diary-mood mono" style={{ color: m.color }}>{m.label}</span>
                 </button>
               );
@@ -2639,50 +2476,17 @@ function DiaryModule() {
         {new Set(state.diary.map((e) => e.date)).size} day{new Set(state.diary.map((e) => e.date)).size === 1 ? "" : "s"} written
       </div>
 
-      <div className="grid-2">
-        <Card>
-          <SectionTitle icon={Heart} title="Mood over time" sub="Average per day, last 30 days" />
-          <ChartFrame height={230}>
-            <LineChart data={moodSeries} margin={{ top: 6, right: 6, left: -24, bottom: 0 }}>
-              <CartesianGrid stroke={ct.grid} vertical={false} />
-              <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={4} />
-              <YAxis domain={[1, 5]} ticks={[1, 2, 3, 4, 5]} tickFormatter={(v) => MOODS[v - 1].label} width={58} tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} />
-              <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [v, "Mood"]} />
-              <Line dataKey="mood" stroke={dt.accent} strokeWidth={2.6} dot={{ r: 3, fill: dt.accent }} connectNulls type="monotone" />
-            </LineChart>
-          </ChartFrame>
-        </Card>
-        <Card>
-          <SectionTitle icon={Activity} title="Mood split" sub="Across every reflection" />
-          {!moodSplit.length ? <Empty icon={Heart} title="No moods yet" body="Each reflection records how you felt." /> : (
-            <ChartFrame height={230}>
-              <PieChart>
-                <Pie data={moodSplit} dataKey="value" nameKey="name" outerRadius="78%" innerRadius="46%" paddingAngle={3} stroke="none">
-                  {moodSplit.map((m) => <Cell key={m.name} fill={m.color} />)}
-                </Pie>
-                <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} />
-                <Legend wrapperStyle={{ fontSize: 11 }} />
-              </PieChart>
-            </ChartFrame>
-          )}
-        </Card>
-      </div>
-
       <Card>
-        <SectionTitle icon={LayoutGrid} title="Last 16 weeks" sub="Each square is a day. Colour follows your mood." />
-        <Heatmap weeks={16}
-          colorOf={(d) => {
-            const day = state.diary.filter((e) => e.date === d);
-            if (!day.length) return null;
-            const m = Math.round(avg(day.map((e) => e.mood)));
-            return (MOODS.find((x) => x.v === clamp(m, 1, 5)) || MOODS[2]).color;
-          }}
-          labelOf={(d) => {
-            const day = state.diary.filter((e) => e.date === d);
-            if (!day.length) return `${fmtShort(d)} — nothing written`;
-            const m = Math.round(avg(day.map((e) => e.mood)));
-            return `${fmtShort(d)} — ${day.length} entr${day.length === 1 ? "y" : "ies"}, ${(MOODS.find((x) => x.v === clamp(m, 1, 5)) || MOODS[2]).label}`;
-          }} />
+        <SectionTitle icon={Heart} title="Mood over time" sub="Average per day, last 30 days" />
+        <ChartFrame height={230}>
+          <LineChart data={moodSeries} margin={{ top: 6, right: 6, left: -24, bottom: 0 }}>
+            <CartesianGrid stroke={ct.grid} vertical={false} />
+            <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={4} />
+            <YAxis domain={[1, 5]} ticks={[1, 2, 3, 4, 5]} tickFormatter={(v) => MOODS[v - 1].label} width={58} tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} />
+            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [v, "Mood"]} />
+            <Line dataKey="mood" stroke={dt.accent} strokeWidth={2.6} dot={{ r: 3, fill: dt.accent }} connectNulls type="monotone" />
+          </LineChart>
+        </ChartFrame>
       </Card>
 
       {/* editor */}
@@ -3137,7 +2941,7 @@ function ScheduleModule() {
   const monthDays = useMemo(() => {
     const first = new Date(cursor.y, cursor.m, 1);
     const start = new Date(first);
-    start.setDate(1 - ((first.getDay() + 6) % 7)); // Monday-first grid
+    start.setDate(1 - ((first.getDay() + 6) % 7));
     return Array.from({ length: 42 }, (_, i) => { const d = new Date(start); d.setDate(start.getDate() + i); return iso(d); });
   }, [cursor]);
 
@@ -3281,8 +3085,6 @@ function ScheduleModule() {
         )}
       </Card>
 
-      <ScheduleStats />
-
       <Modal open={!!sheet} onClose={() => setSheet(null)} title={sheet ? fmtLong(sheet) : ""} width={460}>
         {sheet && (
           <>
@@ -3355,58 +3157,9 @@ function ScheduleModule() {
   );
 }
 
-function ScheduleStats() {
-  const { state, theme } = useApp();
-  const ct = useChartTheme();
-  const t = today();
-
-  const load = Array.from({ length: 14 }, (_, i) => addDays(t, i)).map((d) => ({
-    label: fmtShort(d),
-    count: state.events.filter((e) => e.date === d).length,
-  }));
-  const kinds = EVENT_KINDS.map((k) => ({ name: k.label, color: k.color, value: state.events.filter((e) => e.kind === k.id).length })).filter((x) => x.value);
-
-  if (!state.events.length) return null;
-
-  return (
-    <div className="grid-2">
-      <Card>
-        <SectionTitle icon={BarChart3} title="The fortnight ahead" sub="How many things land on each day" />
-        <ChartFrame height={210}>
-          <BarChart data={load} margin={{ top: 6, right: 6, left: -30, bottom: 0 }}>
-            <CartesianGrid stroke={ct.grid} vertical={false} />
-            <XAxis dataKey="label" tick={{ fill: ct.axis, fontSize: 10 }} axisLine={false} tickLine={false} interval={1} />
-            <YAxis allowDecimals={false} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} formatter={(v) => [`${v} event${v === 1 ? "" : "s"}`, "Scheduled"]} cursor={{ fill: ct.grid }} />
-            <Bar dataKey="count" fill={theme.accent} radius={[5, 5, 0, 0]} barSize={16} />
-          </BarChart>
-        </ChartFrame>
-      </Card>
-      <Card>
-        <SectionTitle icon={Activity} title="Kinds of commitment" sub="Everything on the calendar" />
-        <ChartFrame height={Math.max(150, kinds.length * 42)}>
-          <BarChart data={kinds} layout="vertical" margin={{ top: 4, right: 40, left: 4, bottom: 4 }}>
-            <CartesianGrid stroke={ct.grid} horizontal={false} />
-            <XAxis type="number" allowDecimals={false} tick={{ fill: ct.axis, fontSize: 11 }} axisLine={false} tickLine={false} />
-            <YAxis type="category" dataKey="name" width={78} tick={{ fill: ct.axis, fontSize: 12 }} axisLine={false} tickLine={false} />
-            <Tooltip trigger={TIP_TRIGGER} contentStyle={ct.tip} cursor={{ fill: ct.grid }}
-              formatter={(v) => [`${v} on the calendar`, "Scheduled"]} />
-            <Bar dataKey="value" radius={[0, 7, 7, 0]} barSize={20}
-              label={{ position: "right", fill: ct.axis, fontSize: 11.5 }}>
-              {kinds.map((k) => <Cell key={k.name} fill={k.color} />)}
-            </Bar>
-          </BarChart>
-        </ChartFrame>
-      </Card>
-    </div>
-  );
-}
-
 /* ========================== 6 · SETTINGS ========================== */
 
-function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syncing, lastSync, onSyncNow, onChangeCloudPassword, onSendReset, onUseResetCode, onStartTour,
-                         onDriveLink, onDriveUnlink, onDriveBackup, onDriveRestore,
-                         driveMsg, onClearDriveMsg }) {
+function SettingsModule({ onSignOut, onDelete, syncing, lastSync, onSyncNow, onChangeCloudPassword, onSendReset, onUseResetCode, onStartTour }) {
   const { state, update, theme, toast } = useApp();
   const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
   const [pwErr, setPwErr] = useState("");
@@ -3419,11 +3172,6 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
   const [rcode, setRcode] = useState("");
   const [rnew, setRnew] = useState("");
   const [rnew2, setRnew2] = useState("");
-  const restoreRef = useRef(null);
-  const [snaps, setSnaps] = useState(null);
-  const [confirmSnap, setConfirmSnap] = useState(null);
-  const loadSnaps = useCallback(() => { store.listSnapshots().then(setSnaps); }, []);
-  useEffect(() => { loadSnaps(); }, [loadSnaps]);
   const [del, setDel] = useState({ email: "", password: "" });
   const [delErr, setDelErr] = useState("");
 
@@ -3456,7 +3204,7 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
     setDelErr("");
     setDeleting(true);
     try {
-      await onDelete(del.password);          // verifies with the server in cloud mode
+      await onDelete(del.password);
     } catch (e) {
       setDelErr(String(e?.message || e));
     } finally { setDeleting(false); }
@@ -3505,7 +3253,7 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
 
       <div className="grid-2">
         <Card>
-          <SectionTitle icon={Info} title="What's stored" sub="All of it lives on this device only" />
+          <SectionTitle icon={Info} title="What's stored" sub={cloudOn() && !state.account.guest ? "Saved automatically to your email account" : "Stored on this device"} />
           <div className="kv">
             {[["Prayer days", counts.prayers], ["Recitation days", counts.quran], ["Habits", counts.habits],
               ["Nights of sleep", counts.sleep], ["Reflections", counts.diary], ["Focus sessions", counts.focus], ["Events", counts.events]].map(([k, v]) => (
@@ -3644,68 +3392,6 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
         </div>
       </Card>
 
-      <Card>
-        <SectionTitle icon={ShieldCheck} title="Backup file" sub="A file you can keep, and load back in later"
-          right={
-            <div className="row-gap">
-              <Btn variant="soft" size="sm" icon={Check} onClick={() => { downloadBackup(state); toast("Backup saved to your downloads."); }}>Save a backup</Btn>
-              <Btn variant="soft" size="sm" icon={History} onClick={() => restoreRef.current?.click()}>Restore</Btn>
-            </div>
-          } />
-        <p className="modal-note" style={{ marginBottom: 0 }}>
-          Your records are already saved to your account, so this is a spare copy you keep yourself — useful if
-          you ever want your data outside the app. Save it to Drive or email it to yourself.
-        </p>
-        <input ref={restoreRef} type="file" accept="application/json,.json" hidden onChange={async (ev) => {
-          const f = ev.target.files?.[0];
-          ev.target.value = "";
-          if (!f) return;
-          try {
-            const parsed = JSON.parse(await f.text());
-            if (!parsed || typeof parsed !== "object" || !parsed.account)
-              return toast("That file doesn't look like an OutputLab backup.");
-            onRestore(parsed);
-          } catch {
-            toast("That file couldn't be read.");
-          }
-        }} />
-      </Card>
-
-      <Card>
-        <SectionTitle icon={History} title="Restore points" sub="Saved automatically, once a day"
-          right={<Btn variant="soft" size="sm" icon={RotateCcw} onClick={loadSnaps}>Refresh</Btn>} />
-        {!snaps ? (
-          <p className="modal-note" style={{ marginBottom: 0 }}>Checking…</p>
-        ) : !snaps.length ? (
-          <p className="modal-note" style={{ marginBottom: 0 }}>
-            No restore points yet — the first one is saved after a day of use.
-          </p>
-        ) : (
-          <>
-            <div className="snaps">
-              {snaps.map((sn) => (
-                <div className="snap" key={sn.key}>
-                  <div>
-                    <b className="mono">{fmtLong(sn.date)}</b>
-                    <span className="dim">
-                      {sn.counts.prayers} prayer days · {sn.counts.diary} reflections ·
-                      {" "}{sn.counts.habits} habits · {sn.counts.focus} sessions
-                    </span>
-                  </div>
-                  <Btn variant="soft" size="sm" icon={Undo2}
-                    onClick={() => { if (sn.key !== confirmSnap) return setConfirmSnap(sn.key); onRestoreSnapshot(sn.key); setConfirmSnap(null); }}>
-                    {confirmSnap === sn.key ? "Tap again to confirm" : "Roll back"}
-                  </Btn>
-                </div>
-              ))}
-            </div>
-            <p className="modal-note" style={{ margin: "12px 0 0" }}>
-              Rolling back replaces today's records with that day's.
-            </p>
-          </>
-        )}
-      </Card>
-
       <Card className="danger-card">
         <SectionTitle icon={AlertTriangle} title="Delete account" sub="Removes the account and every record above. This can't be undone."
           right={<Btn variant="danger" size="sm" icon={Trash2} onClick={() => { setDel({ email: "", password: "" }); setDelErr(""); setDelOpen(true); }}>Delete account</Btn>} />
@@ -3718,14 +3404,9 @@ function SettingsModule({ onSignOut, onDelete, onRestore, onRestoreSnapshot, syn
           This removes <b>{counts.prayers} prayer days, {counts.diary} reflections, {counts.habits} habits,
           {" "}{counts.focus} focus sessions</b> and everything else — from this phone, permanently.
           {cloudOn()
-            ? `Your account and everything in it are removed from the server straight away. A copy stays on this phone for ${TRASH_DAYS} days, so you can undo it from the sign-in screen — after that it's gone for good.`
-            : `It's kept on this phone for ${TRASH_DAYS} days first, so you can undo it from the sign-in screen — after that it's erased for good.`}
+            ? ` Your account and everything in it are removed from the server straight away.`
+            : ` It's kept on this phone for ${TRASH_DAYS} days first, so you can undo it from the sign-in screen — after that it's erased for good.`}
         </p>
-        <div className="rescue">
-          <ShieldCheck size={15} />
-          <span>Save a backup first and you can load it all back later.</span>
-          <button className="link" onClick={() => { downloadBackup(state); toast("Backup saved to your downloads."); }}>Save a backup</button>
-        </div>
         <Field label="Email"><input className="input" value={del.email} onChange={(e) => { setDel({ ...del, email: e.target.value }); setDelErr(""); }} placeholder={state.account.email} /></Field>
         <Field label="Password"><input className="input" type="password" value={del.password} onChange={(e) => { setDel({ ...del, password: e.target.value }); setDelErr(""); }} /></Field>
         {delErr && <div className="alert"><AlertTriangle size={14} />{delErr}</div>}
@@ -3816,7 +3497,7 @@ const TOUR = [
   { tab: "schedule", icon: CalendarDays, title: "Schedule",
     body: "Events, meetings and reminders. The next seven days sit at the top, and anything in the next three shows on your dashboard." },
   { tab: "settings", icon: SettingsIcon, title: "Yours to set up",
-    body: "Forty themes, a lock for the whole app, backups and restore points. Your records are saved to your account, so a new phone gets everything back." },
+    body: "Forty themes and a lock for the whole app. Everything saves automatically to your email account, so signing in on any phone brings all your records back." },
 ];
 
 function TourOverlay({ step, onNext, onBack, onDone }) {
@@ -3872,6 +3553,7 @@ function Header() {
     <header className="hdr">
       <div className="hdr-top">
         <div className="hdr-welcome">
+          <span className="logo sm hdr-logo"><Mark size={32} /></span>
           <h1 className="hdr-h1">{greet}, {state.account.name.split(" ")[0]}</h1>
         </div>
         <div className="hdr-date mono"><Calendar size={14} /> {fmtLong(t)}</div>
@@ -3928,7 +3610,7 @@ function Nav({ tab, go }) {
           </button>
         ))}
       </div>
-      <p className="nav-foot">Everything stays on this device.</p>
+      <p className="nav-foot">{cloudOn() ? "Synced automatically to your account." : "Everything stays on this device."}</p>
     </nav>
   );
 }
@@ -3945,17 +3627,29 @@ export default function App() {
   const [locked, setLocked] = useState(false);
   const [tourStep, setTourStep] = useState(-1);
   const [driveMsg, setDriveMsg] = useState(null);
-  const [cloud, setCloud] = useState(null);     // { token, refresh, userId, email }
+  const [cloud, setCloud] = useState(null);
   const [syncing, setSyncing] = useState(false);
   const pushRef = useRef(null);
-  const syncSafeRef = useRef(false);   // true only after a confirmed read
-  const remoteWeightRef = useRef(0);   // how much the server held when we read it
+  const syncSafeRef = useRef(false);
+  const remoteWeightRef = useRef(0);
   const [syncSafe, setSyncSafe] = useState(false);
   const stateRef = useRef(null);
   const cloudRef = useRef(null);
   const [lastSync, setLastSync] = useState(0);
   const snapRef = useRef(null);
   const fired = useRef(new Set());
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const href = "data:image/svg+xml," + encodeURIComponent(APP_ICON_SVG);
+    let link = document.querySelector("link[rel='icon']");
+    if (!link) {
+      link = document.createElement("link");
+      link.rel = "icon";
+      document.head.appendChild(link);
+    }
+    link.href = href;
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -3978,7 +3672,7 @@ export default function App() {
             if (!alive) return;
             await adoptSession(fresh, null, { silent: true });
           } catch {
-            await clearSession();          // expired — the user signs in again
+            await clearSession();
           }
         });
       }
@@ -3987,19 +3681,15 @@ export default function App() {
     return () => { alive = false; };
   }, []);
 
-
-  // Single place that writes to the server, so the timer, the manual button
-  // and the flush-on-close path all behave identically.
   const pushNow = useCallback(async (st, c) => {
     const snap = st || stateRef.current;
     const cc = c || cloudRef.current;
-    if (!cloudOn() || !cc?.token || !snap?.account) return false;
-    // Never write until this session has successfully read the account first.
+    if (!cloudOn() || !cc?.token || !snap?.account || snap.account.guest) return false;
     if (!syncSafeRef.current) return false;
-    // And never let an empty device flatten an account that holds records.
     if (stateWeight(snap) === 0 && remoteWeightRef.current > 0) return false;
     try {
-      await cloudPush(cc.token, cc.userId, snap);
+      await cloudPush(cc.token, cc.userId, snap, cc.email);
+      remoteWeightRef.current = stateWeight(snap);
       setLastSync(Date.now());
       return true;
     } catch {
@@ -4009,13 +3699,13 @@ export default function App() {
         cloudRef.current = next;
         setCloud(next);
         await saveSession({ refresh_token: next.refresh });
-        await cloudPush(next.token, next.userId, snap);
+        await cloudPush(next.token, next.userId, snap, next.email);
+        remoteWeightRef.current = stateWeight(snap);
         setLastSync(Date.now());
         return true;
       } catch { return false; }
     }
   }, []);
-
 
   const syncNow = async () => {
     if (!cloudOn()) return toast("Cloud accounts aren't switched on.");
@@ -4025,30 +3715,23 @@ export default function App() {
     toast(ok ? "Everything is saved to your account." : "Couldn't reach the server — it'll retry.");
   };
 
-  // debounced persistence
   const saveRef = useRef(null);
   useEffect(() => {
     if (!ready || !state) return;
     clearTimeout(saveRef.current);
     saveRef.current = setTimeout(() => {
       store.set(state);
-      if (cloud?.token && state.account) {
+      if (cloud?.token && state.account && !state.account.guest) {
         clearTimeout(pushRef.current);
-        pushRef.current = setTimeout(() => { pushNow(state, cloud); }, 600);
+        pushRef.current = setTimeout(() => { pushNow(state, cloud); }, 400);
       }
-      const stamp = `${state.account?.email || ""}:${today()}`;
-      if (state.account && snapRef.current !== stamp) {
-        snapRef.current = stamp;
-        store.snapshot(state);
-      }
-    }, 500);
+    }, 400);
     return () => clearTimeout(saveRef.current);
   }, [state, ready, cloud, pushNow]);
 
   useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => { cloudRef.current = cloud; }, [cloud]);
 
-  // Android kills the webview when you swipe the app away — push before that
   useEffect(() => {
     if (!cloudOn()) return;
     const flush = () => {
@@ -4069,7 +3752,6 @@ export default function App() {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400);
   }, []);
 
-  // If the first read failed, keep trying quietly — once it lands, saving resumes.
   useEffect(() => {
     if (!cloudOn() || syncSafe || !cloud?.token) return;
     const id = setInterval(async () => {
@@ -4095,7 +3777,6 @@ export default function App() {
     [state?.theme]
   );
 
-  // reminder engine
   useEffect(() => {
     if (!state?.events?.length) return;
     const check = () => {
@@ -4124,14 +3805,11 @@ export default function App() {
       return;
     }
     if (cloudOn()) {
-      await pushNow();                    // make sure nothing unsaved is lost
+      await pushNow();
       await clearSession();
       setCloud(null);
       syncSafeRef.current = false;
       setSyncSafe(false);
-      // Keep the records on the device, stamped with whose they are. That way
-      // signing back in works even with no signal, and a different account
-      // signing in on this phone can never inherit them.
       setState((st) => ({ ...st, session: false, cachedFor: st.account?.email || "" }));
     } else {
       update((s) => ({ ...s, session: false }));
@@ -4140,21 +3818,23 @@ export default function App() {
   };
   const deleteAccount = async (password) => {
     if (cloudOn()) {
-      // prove it's really them before destroying anything
       const sess = await cloudSignIn(state.account.email, password);
       const token = sess?.access_token;
       if (!token) throw new Error("That password is wrong.");
+      const userId = cloud?.userId || sess.user.id;
+      await cloudCall(`/rest/v1/app_state?user_id=eq.${userId}`,
+        { method: "DELETE", headers: { Prefer: "return=minimal" } }, token).catch(() => {});
       try {
         await cloudCall("/rest/v1/rpc/delete_own_account", { method: "POST", body: "{}" }, token);
       } catch {
-        // if the helper isn't installed, at least remove their data
-        await cloudCall(`/rest/v1/app_state?user_id=eq.${cloud?.userId || sess.user.id}`,
-          { method: "DELETE", headers: { Prefer: "return=minimal" } }, token);
+        // RPC delete_own_account not yet created in Supabase SQL Editor
       }
       await clearSession();
       setCloud(null);
+      syncSafeRef.current = false;
+      setSyncSafe(false);
     }
-    await store.trash(state);      // recoverable on this phone for TRASH_DAYS
+    await store.trash(state);
     await store.wipe();
     fired.current.clear();
     setState(freshState());
@@ -4163,8 +3843,6 @@ export default function App() {
     toast("Account deleted. Everything has been cleared.");
   };
 
-  // Takes a Supabase session, pulls whatever is stored for that account and
-  // merges it with what's on this device. Newer wins; photos stay local.
   const adoptSession = useCallback(async (sess, nameHint, opts = {}) => {
     const userId = sess?.user?.id;
     const email = sess?.user?.email;
@@ -4175,9 +3853,6 @@ export default function App() {
       await saveSession({ refresh_token: sess.refresh_token });
       setCloud({ token: sess.access_token, refresh: sess.refresh_token, userId, email });
 
-      // A failed request and an empty account look identical unless we track
-      // them apart. Confusing the two is how a fresh phone can overwrite a
-      // full account with nothing, so nothing is written until this is true.
       let remote = null, pulled = false;
       try {
         remote = await cloudPull(sess.access_token, userId);
@@ -4215,7 +3890,7 @@ export default function App() {
 
   const sendResetEmail = async () => {
     if (!state.account?.email) throw new Error("There's no email on this account.");
-    await cloudResetEmail(state.account.email);   // errors bubble up to the button
+    await cloudResetEmail(state.account.email);
   };
 
   const useResetCode = async (code, next) => {
@@ -4226,7 +3901,6 @@ export default function App() {
 
   const changeCloudPassword = async (current, next) => {
     if (!cloud?.token) throw new Error("You're not signed in.");
-    // confirm the current password really is theirs before changing it
     let sess;
     try { sess = await cloudSignIn(state.account.email, current); }
     catch { throw new Error("Your current password is wrong."); }
@@ -4234,7 +3908,6 @@ export default function App() {
     toast("Password changed.");
   };
 
-  // The tour drives the real tabs, so people see the actual screens
   const goTour = (i) => {
     if (i < 0 || i >= TOUR.length) return;
     setTourStep(i);
@@ -4269,12 +3942,6 @@ export default function App() {
     toast("Account recovered. Everything is back.");
   };
 
-  const forgetTrash = async () => {
-    await store.emptyTrash();
-    setTrash(null);
-    toast("Deleted account erased for good.");
-  };
-
   const restoreSnapshot = async (key) => {
     const snap = await store.readSnapshot(key);
     if (!snap) return toast("That restore point couldn't be read.");
@@ -4284,65 +3951,6 @@ export default function App() {
     setTab("home");
     toast("Restored.");
   };
-
-  const driveLink = async () => {
-    setDriveMsg({ kind: "info", text: "Opening the Google account picker…" });
-    try {
-      const email = await driveSignIn();
-      setDriveMsg({ kind: "info", text: `Signed in as ${email}. Uploading first backup…` });
-      await driveUpload(state);
-      update((st) => ({ ...st, drive: { ...st.drive, email, lastBackup: Date.now() } }));
-      setDriveMsg({ kind: "ok", text: `Linked to ${email}. First backup saved.` });
-      toast("Google Drive linked.");
-    } catch (e) {
-      // shown in the card, not a toast, so it can be read and screenshotted
-      setDriveMsg({ kind: "err", text: e?.message || String(e) || "Couldn't link Google Drive." });
-    }
-  };
-
-  const driveUnlink = async () => {
-    await driveSignOut();
-    update((st) => ({ ...st, drive: { email: "", lastBackup: 0, auto: true } }));
-    toast("Drive unlinked. The backup file stays in your Drive.");
-  };
-
-  const driveBackup = async (quiet = false) => {
-    try {
-      await driveUpload(state);
-      update((st) => ({ ...st, drive: { ...st.drive, lastBackup: Date.now() } }));
-      if (!quiet) setDriveMsg({ kind: "ok", text: "Backed up to your Drive." });
-      return true;
-    } catch (e) {
-      if (!quiet) setDriveMsg({ kind: "err", text: e?.message || String(e) || "Backup failed." });
-      return false;
-    }
-  };
-
-  const driveRestore = async () => {
-    try {
-      const found = await driveDownload();
-      if (!found) { setDriveMsg({ kind: "err", text: "No backup found in that Google account." }); return; }
-      const merged = { ...freshState(), ...found.data, session: true };
-      if (merged.account && !merged.account.recovery) merged.account.recovery = makeCode();
-      fired.current.clear();
-      setState(merged);
-      setJustDeleted(false);
-      setTab("home");
-      setDriveMsg({ kind: "ok", text: `Restored from ${fmtShort(iso(new Date(found.modifiedTime)))}.` });
-      toast("Restored from Drive.");
-    } catch (e) {
-      setDriveMsg({ kind: "err", text: e?.message || String(e) || "Couldn't restore from Drive." });
-    }
-  };
-
-  // quiet daily upload once linked
-  useEffect(() => {
-    if (!ready || !state?.account || !state.drive?.email || !state.drive.auto) return;
-    if (Date.now() - (state.drive.lastBackup || 0) < 86400000) return;
-    const id = setTimeout(() => { driveBackup(true); }, 6000);
-    return () => clearTimeout(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, state?.account, state?.drive?.email, state?.drive?.auto, state?.drive?.lastBackup]);
 
   const restoreBackup = (parsed) => {
     const merged = { ...freshState(), ...parsed, session: true };
@@ -4357,7 +3965,7 @@ export default function App() {
   useEffect(() => {
     if (!ready || !state?.session || state.tourDone || locked) return;
     if (tourStep !== -1) return;
-    const id = setTimeout(() => goTour(0), 700);   // let the app settle first
+    const id = setTimeout(() => goTour(0), 700);
     return () => clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, state?.session, state?.tourDone, locked]);
@@ -4419,12 +4027,8 @@ export default function App() {
               {tab === "schedule" && <ScheduleModule />}
               {tab === "settings" && <SettingsModule
                   onSignOut={signOut} onDelete={deleteAccount}
-                  onRestore={restoreBackup} onRestoreSnapshot={restoreSnapshot}
                   syncing={syncing} lastSync={lastSync} onSyncNow={syncNow}
-                  onChangeCloudPassword={changeCloudPassword} onSendReset={sendResetEmail} onUseResetCode={useResetCode} onStartTour={() => goTour(0)}
-                  onDriveLink={driveLink} onDriveUnlink={driveUnlink}
-                  onDriveBackup={driveBackup} onDriveRestore={driveRestore}
-                  driveMsg={driveMsg} onClearDriveMsg={() => setDriveMsg(null)} />}
+                  onChangeCloudPassword={changeCloudPassword} onSendReset={sendResetEmail} onUseResetCode={useResetCode} onStartTour={() => goTour(0)} />}
             </div>
           </main>
         </div>
@@ -4502,8 +4106,11 @@ const CSS = `
 /* nav */
 .nav { border-right: 1px solid var(--border); background: var(--surface); padding: 22px 14px; display: flex; flex-direction: column; gap: 22px; position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto; }
 .nav-brand { display: flex; align-items: center; gap: 10px; padding-left: 6px; }
-.logo { width: 44px; height: 44px; border-radius: 13px; display: grid; place-items: center; font-family: 'Fraunces', serif; font-weight: 700; font-size: 17px; letter-spacing: .04em; background: linear-gradient(140deg, var(--accent), var(--accent2)); color: var(--onAccent); }
-.logo.sm { width: 32px; height: 32px; border-radius: 10px; font-size: 13px; }
+.logo { width: 44px; height: 44px; border-radius: 13px; display: grid; place-items: center; overflow: hidden; background: #000000; color: #FFFFFF; box-shadow: inset 0 0 0 1px rgba(255,255,255,.14); flex: none; }
+.logo svg { width: 100%; height: 100%; display: block; }
+.logo.sm { width: 32px; height: 32px; border-radius: 10px; }
+.hdr-welcome { display: flex; align-items: center; gap: 11px; }
+.hdr-logo, .auth-mob-brand { display: none; }
 .nav-brand-t { font-family: 'Fraunces', serif; font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
 .nav-items { display: flex; flex-direction: column; gap: 3px; }
 .nav-btn { position: relative; display: flex; align-items: center; gap: 11px; padding: 10px 12px; border: 0; background: transparent; color: var(--muted); border-radius: 11px; font-size: 13.5px; font-weight: 500; text-align: left; transition: background .15s, color .15s; }
@@ -4587,10 +4194,10 @@ const CSS = `
 /* modal */
 .modal-wrap { position: fixed; inset: 0; background: rgba(4,6,10,.62); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 20px; z-index: 60; animation: fade .16s ease; }
 @keyframes fade { from { opacity: 0; } }
-.modal { width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 20px; box-shadow: var(--shadow); max-height: 88vh; display: flex; flex-direction: column; }
+.modal { width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 20px; box-shadow: var(--shadow); max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 18px; border-bottom: 1px solid var(--border); }
 .modal-head h3 { font-family: 'Fraunces', serif; font-size: 17px; font-weight: 600; }
-.modal-body { padding: 18px; overflow-y: auto; }
+.modal-body { padding: 18px; overflow-y: auto; overflow-x: hidden; }
 .modal-actions { display: flex; align-items: center; gap: 9px; margin-top: 16px; }
 .modal-note { font-size: 13px; color: var(--muted); line-height: 1.6; margin-bottom: 14px; }
 
@@ -4741,21 +4348,13 @@ const CSS = `
 .diary-search input:focus { outline: none; }
 .diary-empty { border: 1px dashed; border-radius: 15px; padding: 34px; display: grid; place-items: center; gap: 10px; text-align: center; font-size: 13px; }
 .diary-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
-.diary-card { position: relative; border: 1px solid; border-radius: 15px; padding: 14px; text-align: left; transition: .15s; }
+.diary-card { position: relative; border: 1px solid; border-radius: 15px; padding: 14px; text-align: left; transition: .15s; min-width: 0; overflow: hidden; }
 .diary-card:hover { transform: translateY(-2px); }
 .diary-card-top { display: flex; align-items: center; justify-content: space-between; font-size: 11px; margin-bottom: 7px; }
-.diary-card h4 { font-family: 'Fraunces', serif; font-size: 15.5px; font-weight: 600; margin-bottom: 5px; }
-.diary-card p { font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; }
+.diary-card h4 { font-family: 'Fraunces', serif; font-size: 15.5px; font-weight: 600; margin-bottom: 5px; overflow-wrap: anywhere; word-break: break-word; }
+.diary-card p { font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .mood-dot { width: 8px; height: 8px; border-radius: 50%; }
-.diary-thumbs { display: flex; gap: 5px; margin-top: 10px; align-items: center; }
-.diary-thumbs img { width: 42px; height: 42px; object-fit: cover; border-radius: 8px; }
-.diary-thumbs .more { font-size: 11px; }
 .diary-mood { display: block; margin-top: 10px; font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; font-weight: 600; }
-.pic-row { display: flex; flex-wrap: wrap; gap: 8px; }
-.pic { position: relative; width: 74px; height: 74px; }
-.pic img { width: 100%; height: 100%; object-fit: cover; border-radius: 11px; }
-.pic button { position: absolute; top: -5px; right: -5px; width: 20px; height: 20px; border-radius: 50%; border: 0; background: #EF4444; color: #fff; display: grid; place-items: center; }
-.pic-add { width: 74px; height: 74px; border-radius: 11px; border: 1px dashed var(--border); background: var(--surface2); color: var(--muted); display: grid; place-items: center; gap: 3px; font-size: 10.5px; }
 
 /* focus */
 .focus-shell { border: 1px solid; border-radius: 20px; padding: 22px; }
@@ -4848,6 +4447,8 @@ const CSS = `
 @media (max-width: 980px) {
   .shell { grid-template-columns: 1fr; }
   .nav { display: none; }
+  .hdr-logo { display: grid; }
+  .auth-mob-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
   .grid-2, .grid-3 { grid-template-columns: 1fr; }
   .auth { grid-template-columns: 1fr; }
   .auth-art { display: none; }
@@ -4874,12 +4475,10 @@ const CSS = `
   .toasts { left: 12px; right: 12px; bottom: calc(74px + env(safe-area-inset-bottom)); }
   .toast { max-width: none; }
 
-  /* sheets instead of centred dialogs */
   .modal-wrap { align-items: flex-end; padding: 0; }
   .modal { max-width: none !important; border-radius: 20px 20px 0 0; max-height: 92dvh; border-bottom: 0; }
   .modal-body { padding: 16px 14px calc(20px + env(safe-area-inset-bottom)); }
 
-  /* iOS zooms any field under 16px on focus */
   .input, .diary-search input, .pin-input { font-size: 16px; }
   .input-xs { font-size: 14px; width: 78px; }
   .icon-btn { width: 38px; height: 38px; }
@@ -4951,14 +4550,12 @@ const CSS = `
   .ar-app *, .boot * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
 
-/* heatmap (week per column, day per row) */
 .hm { display: grid; grid-template-rows: repeat(7, 1fr); grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; }
 .hm-c { aspect-ratio: 1; border-radius: 3px; border: 0; padding: 0; background: var(--surface2); transition: transform .12s; }
 .hm-c.future { opacity: .3; }
 .hm-c:not(:disabled) { cursor: pointer; }
 .hm-c:not(:disabled):hover { transform: scale(1.22); }
 
-/* next seven days, under the New event button */
 .next7 { border: 1px solid var(--border); background: var(--surface2); border-radius: 13px; padding: 10px 12px; margin-bottom: 14px; display: flex; align-items: center; gap: 12px; }
 .next7-h { display: flex; align-items: center; gap: 6px; font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
 .next7-none { font-size: 12.5px; color: var(--muted); }
@@ -4968,7 +4565,6 @@ const CSS = `
 .next7-when { font-size: 10.5px; color: var(--muted); }
 .next7-t { font-weight: 550; }
 
-/* the stretches recorded for one night */
 .sleep-entries { margin-top: 14px; border: 1px solid var(--border); border-radius: 13px; padding: 10px 12px; background: var(--surface2); }
 .sleep-entries-h { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); padding-bottom: 8px; border-bottom: 1px solid var(--border); }
 .sleep-entries-h b { color: var(--text); font-size: 12.5px; }
@@ -4988,8 +4584,7 @@ const CSS = `
 .code-box { font-size: 20px; font-weight: 600; letter-spacing: .14em; text-align: center; padding: 16px; border-radius: 13px; border: 1px dashed var(--accent); background: var(--surface2); color: var(--accent); margin-bottom: 4px; }
 @media (max-width: 620px) { .code-box { font-size: 16px; letter-spacing: .08em; } }
 
-/* rich text editor */
-.rt { border: 1px solid var(--border); border-radius: 13px; overflow: hidden; background: var(--bg); }
+.rt { border: 1px solid var(--border); border-radius: 13px; overflow: hidden; background: var(--bg); width: 100%; max-width: 100%; }
 .rt-bar { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; padding: 6px 8px; background: var(--surface2); border-bottom: 1px solid var(--border); }
 .rt-btn { width: 30px; height: 30px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--muted); display: grid; place-items: center; transition: .13s; }
 .rt-btn:hover { background: var(--surface); color: var(--text); }
@@ -4999,7 +4594,8 @@ const CSS = `
 .rt-hi-pop { position: absolute; top: 34px; left: 0; z-index: 20; display: flex; gap: 5px; padding: 7px; border-radius: 11px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
 .rt-hi-pop button { width: 22px; height: 22px; border-radius: 6px; border: 1px solid rgba(0,0,0,.14); }
 .rt-hi-none { background: var(--surface2) !important; color: var(--muted); display: grid; place-items: center; }
-.rt-body { min-height: 240px; max-height: 56vh; overflow-y: auto; padding: 14px; font-size: 14px; line-height: 1.75; color: var(--text); outline: none; }
+.rt-body { min-height: 240px; max-height: 56vh; overflow-y: auto; overflow-x: hidden; padding: 14px; font-size: 14px; line-height: 1.75; color: var(--text); outline: none; width: 100%; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.rt-body * { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
 .rt-body.big { min-height: 420px; max-height: 68vh; }
 .rt-body:empty::before { content: attr(data-placeholder); color: var(--muted); opacity: .8; }
 .rt-body blockquote { margin: 8px 0; padding-left: 13px; border-left: 3px solid var(--accent); color: var(--muted); font-style: italic; }
@@ -5012,14 +4608,10 @@ const CSS = `
 .rt-body:focus, .rt-body:focus-visible { outline: none !important; }
 .rt:focus-within { border-color: var(--accent); }
 
-/* editor chrome */
 .ed-top { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
 .ed-title { flex: 1; min-width: 0; background: transparent; border: 0; color: var(--text); font-family: 'Fraunces', serif; font-size: 22px; font-weight: 600; letter-spacing: -.02em; padding: 2px 0; }
 .ed-title:focus { outline: none; }
 .ed-title::placeholder { color: var(--muted); opacity: .7; }
-.ed-prompt { display: flex; align-items: center; gap: 9px; width: 100%; text-align: left; padding: 11px 13px; margin-bottom: 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface2); color: var(--muted); font-size: 13px; font-family: inherit; transition: .15s; }
-.ed-prompt:hover { border-color: var(--accent); color: var(--text); }
-.ed-prompt svg { color: var(--accent); flex: none; }
 .ed-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0 14px; flex-wrap: wrap; }
 .ed-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0; }
 .tag-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: var(--surface2); border: 1px solid var(--border); font-size: 11.5px; color: var(--text); }
@@ -5030,12 +4622,10 @@ const CSS = `
 .tag-input::placeholder { color: var(--muted); opacity: .75; }
 .ed-count { font-size: 11.5px; white-space: nowrap; }
 
-/* three good things */
 .tgt { display: flex; flex-direction: column; gap: 8px; }
 .tgt-row { display: flex; align-items: center; gap: 10px; }
 .tgt-n { width: 26px; height: 26px; border-radius: 8px; flex: none; display: grid; place-items: center; background: var(--surface2); border: 1px solid var(--border); color: var(--accent); font-size: 11.5px; font-weight: 600; }
 
-/* tags on the entry cards */
 .card-tags { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 9px; }
 .ctag { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; border: 1px solid; }
 .diary-count { display: flex; align-items: center; justify-content: center; gap: 7px; font-size: 12px; padding: 2px 0 4px; }
@@ -5079,8 +4669,6 @@ const CSS = `
 .acct-foot { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
 .guest-row { display: flex; align-items: center; gap: 12px; margin: 16px 0 12px; font-size: 12px; color: var(--muted); }
 .guest-line { flex: 1; height: 1px; background: var(--border); }
-/* Recharts marks its shapes focusable, so tapping a pie slice drew the global
-   focus ring around it. Real controls keep theirs. */
 .ar-app .recharts-wrapper :focus,
 .ar-app .recharts-wrapper :focus-visible,
 .ar-app .recharts-surface :focus,
@@ -5093,7 +4681,6 @@ const CSS = `
 .applock h2 { font-family: 'Fraunces', serif; font-size: 24px; font-weight: 600; }
 .applock p { font-size: 13px; color: var(--muted); max-width: 300px; }
 .applock .logo { margin-bottom: 6px; }
-/* guided tour */
 .tour { position: fixed; inset: 0; z-index: 80; display: flex; align-items: flex-end; justify-content: center; padding: 18px; pointer-events: none; background: linear-gradient(180deg, transparent 40%, rgba(4,6,10,.55) 100%); }
 .tour-card { pointer-events: auto; width: 100%; max-width: 520px; background: var(--surface); border: 1px solid var(--border); border-radius: 20px; box-shadow: var(--shadow); padding: 16px 16px 12px; animation: tourIn .28s cubic-bezier(.22,.9,.28,1); }
 @keyframes tourIn { from { opacity: 0; transform: translateY(18px); } }
