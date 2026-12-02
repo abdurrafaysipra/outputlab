@@ -1188,7 +1188,7 @@ function Dashboard({ go }) {
     return Math.round((s / 20) * 100);
   };
   const habitPct = (date) => {
-    const live = habitsOnDay(state.habits.filter((h) => !h.archived), state.habitLogs, date);
+    const live = state.habits.filter((h) => !h.archived);
     if (!live.length) return 0;
     const done = live.filter((h) => state.habitLogs[h.id]?.[date]).length;
     return Math.round((done / live.length) * 100);
@@ -1790,9 +1790,8 @@ function HabitsModule() {
   const pctToday = live.length ? Math.round((doneToday / live.length) * 100) : 0;
 
   const trend = lastDays(21).map((d) => {
-    const pool = habitsOnDay(live, state.habitLogs, d);
-    const done = pool.filter((h) => state.habitLogs[h.id]?.[d]).length;
-    return { label: fmtShort(d), pct: pool.length ? Math.round((done / pool.length) * 100) : 0, done };
+    const done = live.filter((h) => state.habitLogs[h.id]?.[d]).length;
+    return { label: fmtShort(d), pct: live.length ? Math.round((done / live.length) * 100) : 0, done };
   });
 
   if (detail) {
@@ -2785,8 +2784,12 @@ function FocusModule() {
         <Card>
           <SectionTitle icon={BarChart3} title="Last seven days" sub="Minutes focused each day"
             right={<div className="row-gap"><span className="pill">Goal</span>
-              <input className="input input-xs mono" type="number" min="15" step="15" value={state.studyGoal}
-                onChange={(e) => update((s) => ({ ...s, studyGoal: Math.max(15, +e.target.value || 60) }))} /><span className="pill">min</span></div>} />
+              <input className="input input-xs mono" type="number" min="1" step="5" value={state.studyGoal}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  update((s) => ({ ...s, studyGoal: raw === "" ? "" : Math.max(0, +raw) }));
+                }}
+                onBlur={() => update((s) => ({ ...s, studyGoal: Math.max(1, +s.studyGoal || 60) }))} /><span className="pill">min</span></div>} />
           <ChartFrame height={230}>
             <ComposedChart data={weekData} margin={{ top: 6, right: 6, left: -22, bottom: 0 }}>
               <CartesianGrid stroke={ct.grid} vertical={false} />
